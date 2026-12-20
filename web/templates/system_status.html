@@ -1,0 +1,41 @@
+
+{% extends "base.html" %}
+{% block content %}
+<section class="kpis">
+    <div class="panel">
+        <small>Web Application</small>
+        <h2>Running</h2>
+    </div>
+    <div class="panel">
+        <small>Trading Engine</small>
+        <h2>Stopped</h2>
+    </div>
+    <div class="panel">
+        <small>Order Execution</small>
+        <h2>Disabled</h2>
+    </div>
+    <div class="panel">
+        <small>Database Folder</small>
+        <h2>{{ "Available" if db_directory_exists else "Missing" }}</h2>
+    </div>
+</section>
+
+<section class="panel">
+    <h2>Database Availability</h2>
+    <div class="tablewrap">
+        <table>
+            <thead>
+                <tr><th>Database</th><th>Availability</th></tr>
+            </thead>
+            <tbody>
+                {% for db in db_status %}
+                <tr>
+                    <td>{{ db.database }}</td>
+                    <td>{{ "Available" if db.available else "Not found" }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

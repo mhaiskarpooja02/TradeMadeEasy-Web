@@ -1,0 +1,354 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ title }} | TradeMadeEasy</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='/style.css') }}">
+
+    <style>
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            background: #f4f6fa;
+        }
+
+        .app-shell {
+            display: flex;
+            min-height: 100vh;
+        }
+
+        .sidebar {
+            width: 250px;
+            flex-shrink: 0;
+            background: #172338;
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            transition: width .2s ease;
+            min-height: 100vh;
+        }
+
+        .sidebar-brand {
+            padding: 22px 18px;
+            font-size: 19px;
+            font-weight: 700;
+            border-bottom: 1px solid #304057;
+            white-space: nowrap;
+        }
+
+        .sidebar-nav {
+            padding: 14px 10px;
+            flex: 1;
+        }
+
+        .nav-group {
+            margin-bottom: 12px;
+        }
+
+        .nav-group summary {
+            padding: 10px;
+            color: #91a2bb;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 1px;
+            cursor: pointer;
+            list-style: none;
+        }
+
+        .nav-group summary::-webkit-details-marker {
+            display: none;
+        }
+
+        .nav-group summary::after {
+            content: "⌄";
+            float: right;
+        }
+
+        .nav-group:not([open]) summary::after {
+            content: "›";
+        }
+
+        .nav-link {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 11px 12px;
+            margin: 3px 0;
+            border-radius: 7px;
+            color: #d0d9e7;
+            text-decoration: none;
+            font-size: 14px;
+            white-space: nowrap;
+        }
+
+        .nav-link:hover {
+            background: #293a54;
+            color: #fff;
+        }
+
+        .nav-link.active {
+            background: #315b91;
+            color: #fff;
+            font-weight: 600;
+        }
+
+        .nav-icon {
+            width: 20px;
+            text-align: center;
+            font-size: 17px;
+            flex-shrink: 0;
+        }
+
+        .sidebar-bottom {
+            padding: 14px;
+            border-top: 1px solid #304057;
+            color: #91a2bb;
+            font-size: 11px;
+        }
+
+        .main-area {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .topbar {
+            height: 58px;
+            background: #fff;
+            border-bottom: 1px solid #e1e6ee;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 22px;
+        }
+
+        .menu-toggle {
+            border: 0;
+            background: transparent;
+            font-size: 23px;
+            cursor: pointer;
+            color: #26364d;
+        }
+
+        .safety {
+            color: #8a5b13;
+            background: #fff3d8;
+            padding: 6px 10px;
+            border-radius: 5px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+
+        .main-content {
+            padding: 24px;
+        }
+
+        .content-heading {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 15px;
+            margin-bottom: 22px;
+        }
+
+        .content-heading h1 {
+            margin: 5px 0;
+        }
+
+        .content-heading p {
+            margin: 5px 0;
+            color: #718096;
+        }
+
+        .page-footer {
+            padding: 22px 0;
+            color: #8490a0;
+            font-size: 12px;
+        }
+
+        .app-shell.collapsed .sidebar {
+            width: 72px;
+        }
+
+        .app-shell.collapsed .sidebar-brand {
+            font-size: 0;
+            padding: 22px 10px;
+            text-align: center;
+        }
+
+        .app-shell.collapsed .sidebar-brand::after {
+            content: "TM";
+            font-size: 18px;
+        }
+
+        .app-shell.collapsed .nav-group summary {
+            font-size: 0;
+            text-align: center;
+        }
+
+        .app-shell.collapsed .nav-group summary::after {
+            display: none;
+        }
+
+        .app-shell.collapsed .nav-link {
+            justify-content: center;
+            padding: 12px 5px;
+        }
+
+        .app-shell.collapsed .nav-label,
+        .app-shell.collapsed .sidebar-bottom {
+            display: none;
+        }
+
+        .mobile-overlay {
+            display: none;
+        }
+
+        @media (max-width: 800px) {
+            .sidebar {
+                position: fixed;
+                z-index: 1000;
+                left: -260px;
+                top: 0;
+                height: 100vh;
+                width: 250px;
+            }
+
+            .app-shell.mobile-open .sidebar {
+                left: 0;
+            }
+
+            .app-shell.collapsed .sidebar {
+                width: 250px;
+            }
+
+            .app-shell.collapsed .sidebar-brand {
+                font-size: 19px;
+                text-align: left;
+            }
+
+            .app-shell.collapsed .sidebar-brand::after {
+                content: none;
+            }
+
+            .app-shell.collapsed .nav-group summary {
+                font-size: 11px;
+                text-align: left;
+            }
+
+            .app-shell.collapsed .nav-link {
+                justify-content: flex-start;
+                padding: 11px 12px;
+            }
+
+            .app-shell.collapsed .nav-label,
+            .app-shell.collapsed .sidebar-bottom {
+                display: block;
+            }
+
+            .app-shell.mobile-open .mobile-overlay {
+                display: block;
+                position: fixed;
+                inset: 0;
+                background: #0008;
+                z-index: 999;
+            }
+
+            .main-content {
+                padding: 16px;
+            }
+        }
+    </style>
+</head>
+
+<body>
+<div class="app-shell" id="appShell">
+
+    <aside class="sidebar">
+        <div class="sidebar-brand">TradeMadeEasy</div>
+
+        <nav class="sidebar-nav">
+            {% for group in nav_groups %}
+            <details class="nav-group"
+                     {% if active in group["keys"] %}open{% endif %}>
+                <summary>{{ group.label }}</summary>
+
+                {% for item in group["items"] %}
+                <a href="{{ item.url }}"
+                   class="nav-link {% if active == item.key %}active{% endif %}"
+                   title="{{ item.label }}">
+                    <span class="nav-icon">{{ item.icon }}</span>
+                    <span class="nav-label">{{ item.label }}</span>
+                </a>
+                {% endfor %}
+            </details>
+            {% endfor %}
+        </nav>
+
+        <div class="sidebar-bottom">
+            Local Web Application<br>
+            Trading engine OFF
+        </div>
+    </aside>
+
+    <div class="mobile-overlay" onclick="closeMobileSidebar()"></div>
+
+    <section class="main-area">
+        <header class="topbar">
+            <button class="menu-toggle"
+                    type="button"
+                    onclick="toggleSidebar()"
+                    title="Toggle navigation">☰</button>
+
+            <span class="safety">READ-ONLY MIGRATION</span>
+        </header>
+
+        <main class="main-content">
+            <div class="content-heading">
+                <div>
+                    <small>TRADEMADEEASY · WEB MIGRATION</small>
+                    <h1>{{ title }}</h1>
+                    <p>{{ description }}</p>
+                </div>
+                <span class="tag">Trading engine OFF</span>
+            </div>
+
+            {% block content %}{% endblock %}
+
+            <footer class="page-footer">
+                Local web interface · Live trading and broker actions are not enabled
+            </footer>
+        </main>
+    </section>
+</div>
+
+<script>
+    const shell = document.getElementById("appShell");
+
+    function toggleSidebar() {
+        if (window.innerWidth <= 800) {
+            shell.classList.toggle("mobile-open");
+        } else {
+            shell.classList.toggle("collapsed");
+            localStorage.setItem(
+                "tme-sidebar-collapsed",
+                shell.classList.contains("collapsed")
+            );
+        }
+    }
+
+    function closeMobileSidebar() {
+        shell.classList.remove("mobile-open");
+    }
+
+    if (
+        window.innerWidth > 800 &&
+        localStorage.getItem("tme-sidebar-collapsed") === "true"
+    ) {
+        shell.classList.add("collapsed");
+    }
+</script>
+</body>
+</html>

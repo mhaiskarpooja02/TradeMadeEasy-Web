@@ -1,0 +1,128 @@
+
+{% extends "base.html" %}
+{% block content %}
+
+<section class="panel">
+
+    <div class="tabs">
+        <a href="#brokers">Angel One</a>
+        <a href="#indicators">Indicators</a>
+        <a href="#email">Email Settings</a>
+    </div>
+
+    <div id="brokers">
+        <h2>Angel One Configuration</h2>
+
+        <div class="formgrid">
+            <label>Client Code
+                <input value="{{ angel.username }}" readonly>
+            </label>
+
+            <label>API Key
+                <input value="{{ angel.api_key_status }}" readonly>
+            </label>
+
+            <label>PIN
+                <input value="{{ angel.pin_status }}" readonly>
+            </label>
+
+            <label>TOTP Secret
+                <input value="{{ angel.totp_status }}" readonly>
+            </label>
+
+            <label>
+                <input type="checkbox"
+                    {% if angel.enabled %}checked{% endif %}
+                    disabled>
+                Angel One Enabled
+            </label>
+
+            <label>
+                <input type="checkbox"
+                    {% if angel.auto_order %}checked{% endif %}
+                    disabled>
+                Auto Order
+            </label>
+        </div>
+
+        <h3>Order Configuration from Database</h3>
+
+        <div class="formgrid">
+            <label>Order Mode
+                <input value="{{ config.get('order_mode', '') }}" readonly>
+            </label>
+
+            <label>Angel Enabled in Order Config
+                <input value="{{ config.get('angel_enabled', '') }}" readonly>
+            </label>
+
+            <label>Angel Auto Order
+                <input value="{{ config.get('angel_auto_order', '') }}" readonly>
+            </label>
+
+            <label>Maximum Quantity
+                <input value="{{ config.get('angel_max_qty', '') }}" readonly>
+            </label>
+        </div>
+
+        <p class="note">
+            API Key, PIN and TOTP values are protected and not displayed.
+        </p>
+    </div>
+
+    <hr>
+
+    <div id="indicators">
+        <h2>Indicator Configuration</h2>
+
+        <div class="formgrid">
+            {% for key, value in indicators.items() %}
+                {% if key != 'email_settings' %}
+                    <label>{{ key }}
+                        <input value="{{ value }}" readonly>
+                    </label>
+                {% endif %}
+            {% endfor %}
+        </div>
+    </div>
+
+    <hr>
+
+    <div id="email">
+        <h2>Email Settings</h2>
+
+        <div class="formgrid">
+            <label>Sender Email
+                <input value="{{ email.sender_email }}" readonly>
+            </label>
+
+            <label>Sender Password
+                <input value="{{ email.password_status }}" readonly>
+            </label>
+
+            <label>
+                <input type="checkbox"
+                    {% if email.enabled %}checked{% endif %}
+                    disabled>
+                Email Enabled
+            </label>
+        </div>
+
+        <label>Receiver Emails</label>
+        <textarea readonly>{{ email.receiver_emails | join(', ') }}</textarea>
+
+        <label>Subject Template</label>
+        <input value="{{ email.subject_template }}" readonly>
+
+        <label>Body Template</label>
+        <textarea readonly>{{ email.body_template }}</textarea>
+    </div>
+
+    <p class="note">
+        Configuration is loaded from your existing JSON files and SQLite
+        database. Editing and saving will be connected separately.
+    </p>
+
+</section>
+
+{% endblock %}

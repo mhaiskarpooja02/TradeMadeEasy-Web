@@ -1,0 +1,103 @@
+
+{% extends "base.html" %}
+{% block content %}
+
+<section class="panel">
+
+    <h2>Capital &amp; Risk Settings</h2>
+
+    <div class="formgrid">
+
+        <label>Total Capital
+            <input type="number" step="0.01"
+                   value="{{ settings.get('total_capital', '') }}" readonly>
+        </label>
+
+        <label>Maximum Swing Capital
+            <input type="number" step="0.01"
+                   value="{{ settings.get('max_swing_capital', '') }}" readonly>
+        </label>
+
+        <label>Available Swing Capital
+            <input type="number" step="0.01"
+                   value="{{ settings.get('available_swing_capital', '') }}" readonly>
+        </label>
+
+        <label>Maximum Per Trade Capital
+            <input type="number" step="0.01"
+                   value="{{ settings.get('max_per_trade_capital', '') }}" readonly>
+        </label>
+
+        <label>Maximum Open Trades
+            <input type="number"
+                   value="{{ settings.get('max_open_trades', '') }}" readonly>
+        </label>
+
+    </div>
+
+    <hr>
+
+    <h2>Price → Quantity Settings</h2>
+
+    <div class="formgrid">
+
+        <label>Price above 100
+            <input type="number" value="{{ settings.get('qty_gt_100', '') }}" readonly>
+        </label>
+
+        <label>Price above 200
+            <input type="number" value="{{ settings.get('qty_gt_200', '') }}" readonly>
+        </label>
+
+        <label>Price above 500
+            <input type="number" value="{{ settings.get('qty_gt_500', '') }}" readonly>
+        </label>
+
+        <label>Price above 700
+            <input type="number" value="{{ settings.get('qty_gt_700', '') }}" readonly>
+        </label>
+
+        <label>Price above 1000
+            <input type="number" value="{{ settings.get('qty_gt_1000', '') }}" readonly>
+        </label>
+
+        <label>Price above 1500
+            <input type="number" value="{{ settings.get('qty_gt_1500', '') }}" readonly>
+        </label>
+
+        <label>Price above 2000
+            <input type="number" value="{{ settings.get('qty_gt_2000', '') }}" readonly>
+        </label>
+
+    </div>
+
+    <hr>
+
+    <h2>Target &amp; Stop Loss Configuration</h2>
+
+    <div class="formgrid">
+
+        <label>Target / SL Mode
+            <input value="{{ settings.get('target_sl_mode', '') }}" readonly>
+        </label>
+
+        <label>Fixed Target %
+            <input type="number" step="0.01"
+                   value="{{ settings.get('fixed_target_percent', '') }}" readonly>
+        </label>
+
+        <label>Fixed Stop Loss %
+            <input type="number" step="0.01"
+                   value="{{ settings.get('fixed_sl_percent', '') }}" readonly>
+        </label>
+
+    </div>
+
+    <p class="note">
+        Settings are loaded from the existing tradefriend_settings.db.
+        This page is currently read-only. No database values are modified.
+    </p>
+
+</section>
+
+{% endblock %}

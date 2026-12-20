@@ -1,0 +1,80 @@
+
+{% extends "base.html" %}
+{% block content %}
+
+<section class="kpis">
+    <div class="panel">
+        <small>Scheduler Status</small>
+        <h2>{{ scheduler.state }}</h2>
+    </div>
+    <div class="panel">
+        <small>Trading Execution</small>
+        <h2>Disabled</h2>
+    </div>
+    <div class="panel">
+        <small>Started At</small>
+        <h2>{{ scheduler.started_at or "Not started" }}</h2>
+    </div>
+</section>
+
+<section class="panel">
+    <h2>Scheduler Controls</h2>
+    <p class="note">
+        Starts the existing scheduler. Automatic trade triggering
+        and broker reconciliation are blocked during migration.
+    </p>
+
+    <form method="post" action="/api/scheduler/start">
+        <button type="submit">Start Scheduler</button>
+    </form>
+
+    <form method="post" action="/api/scheduler/stop">
+        <button type="submit">Stop Scheduler</button>
+    </form>
+
+    {% if scheduler.error %}
+    <p class="note">Error: {{ scheduler.error }}</p>
+    {% endif %}
+</section>
+
+<section class="panel">
+    <h2>Scheduled Workflow</h2>
+    <div class="tablewrap">
+        <table>
+            <thead>
+                <tr><th>Operation</th><th>Scheduled Window</th></tr>
+            </thead>
+            <tbody>
+                <tr><td>Daily cleanup and stock scan</td><td>07:00–08:51</td></tr>
+                <tr><td>Decision runner</td><td>09:15–10:07</td></tr>
+                <tr><td>Morning confirmation</td><td>09:17–10:15</td></tr>
+                <tr><td>LTP trigger and monitoring</td><td>09:16–15:25 · Every 5 minutes</td></tr>
+                <tr><td>Broker reconciliation</td><td>09:16–15:30 · Every 5 minutes</td></tr>
+                <tr><td>End-of-day processing</td><td>15:31–18:55</td></tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="panel">
+    <h2>Blocked Operations</h2>
+    {% for job in scheduler.blocked_jobs %}
+        <p>{{ job.job }} — {{ job.reason }} ({{ job.time }})</p>
+    {% else %}
+        <p class="note">No blocked operations recorded in this session.</p>
+    {% endfor %}
+</section>
+
+<script>
+async function refreshSchedulerStatus() {
+    const response = await fetch("/api/scheduler/status");
+    if (response.ok) {
+        const data = await response.json();
+        document.querySelector("[data-scheduler-status]")?.replaceChildren(
+            document.createTextNode(data.state)
+        );
+    }
+}
+</script>
+
+{% endblock %}
