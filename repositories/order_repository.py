@@ -163,7 +163,13 @@ class OrderRepository:
 
             return [dict(row) for row in rows]
 
-    def fetch_pending_reconciliation(self, limit=100):
+    def fetch_pending_paper_reconciliation(self, limit=100):
+        """
+        Fetch only pending PAPER orders.
+
+        These orders must be reconciled using simulated market prices,
+        never through the Angel One order-status API.
+        """
         with closing(self._connect(self.db_path)) as conn:
             rows = conn.execute(
                 f"""
@@ -171,8 +177,8 @@ class OrderRepository:
                 WHERE status IN (
                     'PENDING', 'OPEN', 'PARTIALLY_FILLED'
                 )
-                AND broker = 'ANGEL_ONE'
-                AND order_mode = 'LIVE'
+                AND broker = 'PAPER'
+                AND order_mode = 'PAPER'
                 ORDER BY id
                 LIMIT ?
                 """,
@@ -180,7 +186,7 @@ class OrderRepository:
             ).fetchall()
 
             return [dict(row) for row in rows]
-        
+
     def update_order_status(
         self,
         order_id,

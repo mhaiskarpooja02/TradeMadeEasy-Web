@@ -1,16 +1,17 @@
-
 import time
 
 from config.trading_config import HISTORY_DELAY
 from core.indicator_calculator import IndicatorCalculator
 from core.market_data_processor import MarketDataProcessor
 from core.scan_result_builder import ScanResultBuilder
+
 from repositories.stock_repository import StockRepository
 from repositories.watchlist_repository import WatchlistRepository
 from repositories.swing_plan_repository import SwingPlanRepository
-from providers.angel_client import AngelOneClient
-from providers.market_data_provider import MarketDataProvider
+
+from providers.nse_historical_provider import NSEHistoricalProvider
 from providers.symbol_resolver import SymbolResolver
+
 from utils.logger import get_logger
 
 
@@ -29,6 +30,7 @@ class DailyScanner:
         result_builder=None,
         plan_repo=None,
     ):
+
         self.stock_repo = stock_repo or StockRepository()
         self.watchlist_repo = watchlist_repo or WatchlistRepository()
         self.plan_repo = plan_repo or SwingPlanRepository()
@@ -37,20 +39,19 @@ class DailyScanner:
         self._owns_watchlist_repo = watchlist_repo is None
         self._owns_plan_repo = plan_repo is None
 
-        self.angel_client = None
-
+        # NSE MCP is the default historical-data provider.
+        # An alternative provider can be injected when required.
         if market_data_provider is None:
-            self.angel_client = AngelOneClient()
-            market_data_provider = MarketDataProvider(
-                self.angel_client
-            )
+            market_data_provider = NSEHistoricalProvider()
+
+        self.market_data_provider = market_data_provider
 
         self.symbol_resolver = (
             symbol_resolver or SymbolResolver(self.stock_repo)
         )
 
         self.market_data_processor = MarketDataProcessor(
-            market_data_provider,
+            self.market_data_provider,
             self.symbol_resolver,
         )
 
@@ -63,6 +64,7 @@ class DailyScanner:
         )
 
     def run(self):
+
         results = []
         scanned = 0
         skipped = 0
@@ -76,10 +78,8 @@ class DailyScanner:
                 len(stocks),
             )
 
-            if self.angel_client is not None:
-                self.angel_client.login()
-
             for stock in stocks:
+
                 symbol = stock["symbol"]
 
                 try:
@@ -91,6 +91,11 @@ class DailyScanner:
 
                     if not candles:
                         skipped += 1
+
+                        logger.info(
+                            "Scanner skipped %s: insufficient historical data.",
+                            symbol,
+                        )
                         continue
 
                     indicators = self.indicator_calculator.calculate(
@@ -107,11 +112,15 @@ class DailyScanner:
                         skipped += 1
                         continue
 
-                    # Persist each valid plan so DecisionRunner can process it.
+                    # Preserve ATR for trade risk and trailing-stop logic.
                     result["atr"] = indicators.get("atr")
+
+                    # Persist the swing plan.
                     plan_id = self.plan_repo.save_plan(result)
+
                     result["swing_plan_id"] = plan_id
 
+                    # Update the active watchlist.
                     self.watchlist_repo.upsert(
                         symbol=result["symbol"],
                         strategy=result["strategy"],
@@ -130,6 +139,7 @@ class DailyScanner:
 
                 except Exception:
                     failed += 1
+
                     logger.exception(
                         "Scanner failed for %s",
                         symbol,
@@ -165,6 +175,7 @@ class DailyScanner:
             self.close()
 
     def close(self):
+
         if self._owns_stock_repo:
             self.stock_repo.close()
 
@@ -173,10 +184,3 @@ class DailyScanner:
 
         if self._owns_plan_repo:
             self.plan_repo.close()
-
-        if self.angel_client is not None:
-            try:
-                if self.angel_client.is_connected():
-                    self.angel_client.logout()
-            except Exception:
-                logger.exception("Angel One logout failed.")

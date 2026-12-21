@@ -1,0 +1,13 @@
+config\broker_config.py:18:class AngelOneCredentials:
+core\market_data_processor.py:11:class MarketDataProcessor:
+core\market_data_processor.py:79:        raw_data = self.market_data_provider.get_historical_data(
+providers\angel_client.py:11:class AngelOneClient:
+providers\angel_order_status_provider.py:8:class AngelOrderStatusProvider:
+providers\market_data_provider.py:10:class MarketDataProvider:
+providers\market_data_provider.py:60:    def get_historical_data(
+providers\nse_historical_provider.py:16:    async def get_historical_data(
+services\nse_history_service.py:15:    async def get_historical_data(
+services\nse_history_service.py:31:            history = await self.provider.get_historical_data(
+testpy\run_all_checks.py:43:    assert callable(MarketDataProvider.get_historical_data)
+testpy\run_all_checks.py:886:    class MarketData:
+testpy\run_all_checks.py:1358:        def get_historical_data(self, **kwargs):

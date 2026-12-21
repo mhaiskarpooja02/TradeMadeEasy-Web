@@ -44,3 +44,4 @@ Pillow>=10.3,<13.0
 # --- Other existing application dependencies ---
 dhanhq
 flet[all]
+mcp

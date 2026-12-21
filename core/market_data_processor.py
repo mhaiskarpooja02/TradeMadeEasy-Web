@@ -1,4 +1,3 @@
-
 from datetime import datetime, timedelta
 
 from config.trading_config import MIN_DAILY_CANDLES
@@ -18,6 +17,7 @@ class MarketDataProcessor:
 
     @staticmethod
     def _normalize_candle(row):
+
         if not isinstance(row, (list, tuple)) or len(row) < 6:
             return None
 
@@ -62,27 +62,46 @@ class MarketDataProcessor:
             return None
 
     def fetch_daily_candles(self, stock):
+
         symbol = str(stock.get("symbol") or "").strip().upper()
 
         if not symbol:
             return []
 
-        resolved = self.symbol_resolver.resolve(symbol)
-
-        if not resolved:
-            logger.warning("Cannot resolve symbol: %s", symbol)
-            return []
-
         end_date = datetime.now()
         start_date = end_date - timedelta(days=400)
 
-        raw_data = self.market_data_provider.get_historical_data(
-            exchange="NSE",
-            symbol_token=resolved["symbol_token"],
-            interval=self.INTERVAL,
-            from_date=start_date,
-            to_date=end_date,
-        )
+        # NSE MCP uses the exchange symbol directly.
+        # Angel One continues using its existing token-based contract.
+        if hasattr(
+            self.market_data_provider,
+            "get_daily_candles",
+        ):
+
+            raw_data = self.market_data_provider.get_daily_candles(
+                symbol=symbol,
+                from_date=start_date,
+                to_date=end_date,
+            )
+
+        else:
+
+            resolved = self.symbol_resolver.resolve(symbol)
+
+            if not resolved:
+                logger.warning(
+                    "Cannot resolve symbol: %s",
+                    symbol,
+                )
+                return []
+
+            raw_data = self.market_data_provider.get_historical_data(
+                exchange="NSE",
+                symbol_token=resolved["symbol_token"],
+                interval=self.INTERVAL,
+                from_date=start_date,
+                to_date=end_date,
+            )
 
         if not isinstance(raw_data, list):
             raise RuntimeError(
@@ -92,14 +111,16 @@ class MarketDataProcessor:
         candles = []
 
         for row in raw_data:
+
             candle = self._normalize_candle(row)
 
             if candle:
                 candles.append(candle)
 
-        candles.sort(key=lambda item: str(item["timestamp"]))
+        candles.sort(
+            key=lambda item: str(item["timestamp"])
+        )
 
-        # Remove duplicate timestamps.
         unique = {}
 
         for candle in candles:
@@ -108,11 +129,13 @@ class MarketDataProcessor:
         candles = list(unique.values())
 
         if len(candles) < MIN_DAILY_CANDLES:
+
             logger.info(
                 "Skipping %s: only %s valid daily candles.",
                 symbol,
                 len(candles),
             )
+
             return []
 
         return candles

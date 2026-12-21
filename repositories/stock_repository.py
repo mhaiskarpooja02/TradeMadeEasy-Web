@@ -35,6 +35,7 @@ class StockRepository:
 
         if row is None:
             self.connection.close()
+            self.connection = None
             raise RuntimeError(
                 f"Required table '{self.TABLE}' not found "
                 f"in {self.db_path}"
@@ -123,7 +124,12 @@ class StockRepository:
     def get_active_symbol(self, symbol):
         row = self.connection.execute(
             """
-            SELECT symbol, symbol_name, symbolnameltp, token
+            SELECT
+                symbol,
+                symbol_name,
+                symbolnameltp,
+                symbolnameltp AS trading_symbol,
+                token
             FROM tradefriend_stocmaster
             WHERE symbol = ? AND is_active = 1
             LIMIT 1

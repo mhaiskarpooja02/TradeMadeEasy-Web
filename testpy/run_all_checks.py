@@ -946,12 +946,1010 @@ def test_trade_monitor_four_stage_booking():
     print("100% final exit: OK")
 
 
+
+def test_nse_historical_pagination():
+    import json
+
+    from providers.nse_historical_provider import NSEHistoricalProvider
+
+    def make_record(day, close):
+        return {
+            "date": f"2026-12-{day:02d}",
+            "series": "EQ",
+            "open": close - 1,
+            "high": close + 2,
+            "low": close - 2,
+            "close": close,
+            "volume": 100000,
+        }
+
+    responses = {
+        "2026-12-18": {
+            "data": [
+                make_record(17, 150),
+                make_record(18, 151),
+            ],
+            "next_end_date": "2026-12-16",
+        },
+        "2026-12-16": {
+            "data": [
+                make_record(15, 148),
+                make_record(16, 149),
+            ],
+            "next_end_date": "2026-12-14",
+        },
+        "2026-12-14": {
+            "data": [
+                make_record(13, 146),
+                make_record(14, 147),
+            ],
+            "next_end_date": "2026-12-12",
+        },
+    }
+
+    class FakeNSEClient:
+
+        def __init__(self):
+            self.calls = []
+
+        async def call_tool(
+            self,
+            server_name,
+            tool_name,
+            arguments,
+        ):
+            assert server_name == "bhavcopy"
+            assert tool_name == "get_stock_history"
+
+            self.calls.append(arguments["endDate"])
+
+            payload = responses[arguments["endDate"]]
+
+            return {
+                "isError": False,
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps(payload),
+                }],
+                "structuredContent": None,
+            }
+
+    client = FakeNSEClient()
+    provider = NSEHistoricalProvider(client=client)
+
+    candles = provider.get_daily_candles(
+        symbol="RELIANCE-EQ",
+        from_date="2026-12-13",
+        to_date="2026-12-18",
+    )
+
+    assert len(client.calls) == 3
+    assert len(candles) == 6
+
+    dates = [row[0] for row in candles]
+
+    assert dates == [
+        "2026-12-13",
+        "2026-12-14",
+        "2026-12-15",
+        "2026-12-16",
+        "2026-12-17",
+        "2026-12-18",
+    ]
+
+    assert len(dates) == len(set(dates))
+
+    print("NSE monthly pagination: OK")
+    print("NSE historical date ordering: OK")
+    print("NSE duplicate-date protection: OK")
+
+
+
+def test_nse_candle_normalization():
+    from providers.nse_historical_provider import NSEHistoricalProvider
+    from core.market_data_processor import MarketDataProcessor
+
+    record = {
+        "date": "2026-12-18",
+        "series": "EQ",
+        "open": 1247.9,
+        "high": 1261.0,
+        "low": 1239.2,
+        "close": 1246.0,
+        "volume": 14151721,
+    }
+
+    row = NSEHistoricalProvider._convert_record(record)
+
+    assert row == [
+        "2026-12-18",
+        1247.9,
+        1261.0,
+        1239.2,
+        1246.0,
+        14151721.0,
+    ]
+
+    candle = MarketDataProcessor._normalize_candle(row)
+
+    assert candle is not None
+    assert candle["timestamp"] == "2026-12-18"
+    assert candle["open"] == 1247.9
+    assert candle["high"] == 1261.0
+    assert candle["low"] == 1239.2
+    assert candle["close"] == 1246.0
+    assert candle["volume"] == 14151721.0
+
+    # Non-EQ series must not enter regular equity history.
+    t0_record = dict(record)
+    t0_record["series"] = "T0"
+
+    assert NSEHistoricalProvider._convert_record(t0_record) is None
+
+    # Missing series must also be rejected.
+    missing_series = dict(record)
+    del missing_series["series"]
+
+    assert NSEHistoricalProvider._convert_record(missing_series) is None
+
+    # Invalid OHLC is still rejected by the processor.
+    invalid_record = dict(record)
+    invalid_record["high"] = 1200
+
+    invalid_row = NSEHistoricalProvider._convert_record(
+        invalid_record
+    )
+
+    assert MarketDataProcessor._normalize_candle(invalid_row) is None
+
+    print("NSE OHLCV mapping: OK")
+    print("NSE EQ series filtering: OK")
+    print("NSE non-EQ rejection: OK")
+    print("MarketDataProcessor candle compatibility: OK")
+    print("Invalid OHLC rejection: OK")
+
+
+
+def test_nse_live_history():
+    import os
+
+    from providers.nse_historical_provider import NSEHistoricalProvider
+    from core.market_data_processor import MarketDataProcessor
+    from core.indicator_calculator import IndicatorCalculator
+    from config.trading_config import MIN_DAILY_CANDLES
+
+    if os.environ.get("RUN_NSE_LIVE_TEST") != "1":
+        print("NSE live test disabled.")
+        return
+
+    symbols = [
+        "RELIANCE",
+        "TCS",
+        "HDFCBANK",
+        "INFY",
+        "ICICIBANK",
+    ]
+
+    provider = NSEHistoricalProvider()
+    processor = MarketDataProcessor(
+        market_data_provider=provider,
+        symbol_resolver=None,
+    )
+    calculator = IndicatorCalculator()
+
+    required_indicators = [
+        "ema20",
+        "ema50",
+        "ema200",
+        "rsi",
+        "atr",
+    ]
+
+    results = []
+    failures = []
+
+    print("\nNSE LIVE FIVE-SYMBOL TEST")
+    print("=" * 65)
+    print(f"Minimum candles required: {MIN_DAILY_CANDLES}")
+    print("Database writes: NONE")
+    print("Order execution: NONE")
+
+    for symbol in symbols:
+        print(f"\nTesting {symbol}...")
+
+        try:
+            stock = {"symbol": f"{symbol}-EQ"}
+
+            # Use the application's actual market-data processing flow.
+            candles = processor.fetch_daily_candles(stock)
+
+            assert isinstance(candles, list), (
+                "MarketDataProcessor did not return a candle list."
+            )
+
+            assert len(candles) >= MIN_DAILY_CANDLES, (
+                f"Insufficient candles: {len(candles)}"
+            )
+
+            dates = [
+                str(candle["timestamp"])
+                for candle in candles
+            ]
+
+            assert dates == sorted(dates), (
+                "Candles are not in chronological order."
+            )
+
+            assert len(dates) == len(set(dates)), (
+                "Duplicate candle dates found."
+            )
+
+            for candle in candles:
+                assert candle is not None
+                assert candle["open"] > 0
+                assert candle["high"] > 0
+                assert candle["low"] > 0
+                assert candle["close"] > 0
+                assert candle["volume"] >= 0
+
+                assert candle["high"] >= max(
+                    candle["open"],
+                    candle["close"],
+                    candle["low"],
+                )
+
+                assert candle["low"] <= min(
+                    candle["open"],
+                    candle["close"],
+                    candle["high"],
+                )
+
+            indicators = calculator.calculate(candles)
+
+            for key in required_indicators:
+                assert key in indicators, (
+                    f"Missing indicator: {key}"
+                )
+                assert indicators[key] is not None, (
+                    f"Indicator returned None: {key}"
+                )
+
+            assert indicators["ema20"] > 0
+            assert indicators["ema50"] > 0
+            assert indicators["ema200"] > 0
+            assert 0 <= indicators["rsi"] <= 100
+            assert indicators["atr"] > 0
+
+            result = {
+                "symbol": symbol,
+                "candles": len(candles),
+                "first_date": dates[0],
+                "last_date": dates[-1],
+                "ema20": indicators["ema20"],
+                "ema50": indicators["ema50"],
+                "ema200": indicators["ema200"],
+                "rsi": indicators["rsi"],
+                "atr": indicators["atr"],
+            }
+
+            results.append(result)
+
+            print(f"[PASS] {symbol}")
+            print(f"  Candles: {len(candles)}")
+            print(f"  Period: {dates[0]} to {dates[-1]}")
+            print(f"  EMA20: {indicators['ema20']:.2f}")
+            print(f"  EMA50: {indicators['ema50']:.2f}")
+            print(f"  EMA200: {indicators['ema200']:.2f}")
+            print(f"  RSI: {indicators['rsi']:.2f}")
+            print(f"  ATR: {indicators['atr']:.2f}")
+
+        except Exception as exc:
+            failures.append({
+                "symbol": symbol,
+                "error": str(exc),
+            })
+
+            print(f"[FAIL] {symbol}: {exc}")
+
+    print("\n" + "=" * 65)
+    print("NSE FIVE-SYMBOL TEST SUMMARY")
+    print("=" * 65)
+
+    for result in results:
+        print(
+            f"[PASS] {result['symbol']} | "
+            f"Candles: {result['candles']} | "
+            f"{result['first_date']} to {result['last_date']}"
+        )
+
+    for failure in failures:
+        print(
+            f"[FAIL] {failure['symbol']} | "
+            f"{failure['error']}"
+        )
+
+    print(f"\nSuccessful symbols: {len(results)}/{len(symbols)}")
+    print(f"Failed symbols: {len(failures)}")
+
+    print("Database writes: NONE")
+    print("Swing-plan persistence: NONE")
+    print("Watchlist updates: NONE")
+    print("Order execution: NONE")
+
+    assert not failures, (
+        f"NSE multi-symbol test failed for "
+        f"{len(failures)} symbol(s)."
+    )
+
+    assert len(results) == len(symbols)
+
+    print("\nAll five NSE symbols passed.")
+
+def test_nse_live_stock_master():
+    import os
+
+    from providers.nse_historical_provider import NSEHistoricalProvider
+    from core.market_data_processor import MarketDataProcessor
+    from core.indicator_calculator import IndicatorCalculator
+    from repositories.stock_repository import StockRepository
+    from config.trading_config import MIN_DAILY_CANDLES
+
+    if os.environ.get("RUN_NSE_STOCK_MASTER_TEST") != "1":
+        print("NSE stock-master test disabled.")
+        return
+
+    target_symbols = [
+        "RELIANCE",
+        "TCS",
+        "HDFCBANK",
+        "INFY",
+        "ICICIBANK",
+        "SBIN",
+        "ITC",
+        "LT",
+        "AXISBANK",
+        "KOTAKBANK",
+    ]
+
+    stock_repo = StockRepository()
+
+    try:
+        active_stocks = stock_repo.get_active_symbols()
+    finally:
+        stock_repo.close()
+
+    stock_map = {
+        str(stock["symbol"]).upper().removesuffix("-EQ"): stock
+        for stock in active_stocks
+    }
+
+    selected_stocks = []
+    failures = []
+
+    for symbol in target_symbols:
+        stock = stock_map.get(symbol)
+
+        if stock is None:
+            failures.append({
+                "symbol": symbol,
+                "error": "Not found in active stock master.",
+            })
+        else:
+            selected_stocks.append(stock)
+
+    provider = NSEHistoricalProvider()
+    processor = MarketDataProcessor(provider, None)
+    calculator = IndicatorCalculator()
+
+    required_indicators = [
+        "ema20",
+        "ema50",
+        "ema200",
+        "rsi",
+        "atr",
+    ]
+
+    results = []
+
+    print("\nNSE LIVE STOCK-MASTER TEST")
+    print("=" * 65)
+    print(f"Active stock-master records: {len(active_stocks)}")
+    print(f"Target symbols: {len(target_symbols)}")
+    print(f"Selected active symbols: {len(selected_stocks)}")
+    print(f"Minimum candles required: {MIN_DAILY_CANDLES}")
+    print("Database writes: NONE")
+    print("Swing-plan persistence: NONE")
+    print("Watchlist updates: NONE")
+    print("Order execution: NONE")
+
+    for stock in selected_stocks:
+        symbol = stock["symbol"]
+
+        print(f"\nTesting stock-master record: {symbol}")
+
+        try:
+            candles = processor.fetch_daily_candles(stock)
+
+            assert isinstance(candles, list), (
+                "MarketDataProcessor did not return a candle list."
+            )
+
+            assert len(candles) >= MIN_DAILY_CANDLES, (
+                f"Insufficient candles: {len(candles)}"
+            )
+
+            dates = [
+                str(candle["timestamp"])
+                for candle in candles
+            ]
+
+            assert dates == sorted(dates), (
+                "Candles are not in chronological order."
+            )
+
+            assert len(dates) == len(set(dates)), (
+                "Duplicate candle dates found."
+            )
+
+            for candle in candles:
+                assert candle["open"] > 0
+                assert candle["high"] > 0
+                assert candle["low"] > 0
+                assert candle["close"] > 0
+                assert candle["volume"] >= 0
+
+                assert candle["high"] >= max(
+                    candle["open"],
+                    candle["close"],
+                    candle["low"],
+                )
+
+                assert candle["low"] <= min(
+                    candle["open"],
+                    candle["close"],
+                    candle["high"],
+                )
+
+            indicators = calculator.calculate(candles)
+
+            for key in required_indicators:
+                assert key in indicators, f"Missing indicator: {key}"
+                assert indicators[key] is not None, (
+                    f"Indicator returned None: {key}"
+                )
+
+            assert indicators["ema20"] > 0
+            assert indicators["ema50"] > 0
+            assert indicators["ema200"] > 0
+            assert 0 <= indicators["rsi"] <= 100
+            assert indicators["atr"] > 0
+
+            result = {
+                "symbol": symbol,
+                "candles": len(candles),
+                "first_date": dates[0],
+                "last_date": dates[-1],
+                "ema20": indicators["ema20"],
+                "ema50": indicators["ema50"],
+                "ema200": indicators["ema200"],
+                "rsi": indicators["rsi"],
+                "atr": indicators["atr"],
+            }
+
+            results.append(result)
+
+            print(f"[PASS] {symbol}")
+            print(f"  Candles: {len(candles)}")
+            print(f"  Period: {dates[0]} to {dates[-1]}")
+            print(f"  EMA200: {indicators['ema200']:.2f}")
+            print(f"  RSI: {indicators['rsi']:.2f}")
+            print(f"  ATR: {indicators['atr']:.2f}")
+
+        except Exception as exc:
+            failures.append({
+                "symbol": symbol,
+                "error": str(exc),
+            })
+
+            print(f"[FAIL] {symbol}: {exc}")
+
+    print("\n" + "=" * 65)
+    print("NSE STOCK-MASTER TEST SUMMARY")
+    print("=" * 65)
+
+    for result in results:
+        print(
+            f"[PASS] {result['symbol']} | "
+            f"Candles: {result['candles']} | "
+            f"{result['first_date']} to {result['last_date']}"
+        )
+
+    for failure in failures:
+        print(
+            f"[FAIL] {failure['symbol']} | "
+            f"{failure['error']}"
+        )
+
+    print(f"\nSuccessful symbols: {len(results)}/10")
+    print(f"Failed or missing symbols: {len(failures)}")
+
+    print("Database writes: NONE")
+    print("Swing-plan persistence: NONE")
+    print("Watchlist updates: NONE")
+    print("Order execution: NONE")
+
+    assert not failures, (
+        f"Stock-master validation failed for {len(failures)} symbols."
+    )
+
+    assert len(results) == 10, (
+        f"Expected 10 successful symbols, got {len(results)}."
+    )
+
+    print("\nAll 10 stock-master symbols passed.")
+
+
+def _create_paper_e2e_trade_repository(tmp_dir):
+    import os
+    import sqlite3
+
+    from repositories.trade_repository import TradeRepository
+
+    db_path = os.path.join(tmp_dir, "paper_e2e_trades.db")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("""
+            CREATE TABLE tradefriend_trades (
+                id INTEGER PRIMARY KEY,
+                symbol TEXT,
+                side TEXT,
+                entry REAL,
+                sl REAL,
+                trailing_sl REAL,
+                target REAL,
+                qty INTEGER,
+                initial_qty INTEGER,
+                remaining_qty INTEGER,
+                position_value REAL,
+                partial_booked_qty INTEGER,
+                realized_pnl REAL,
+                status TEXT,
+                hold_mode INTEGER,
+                updated_at TEXT
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE tradefriend_applied_order_fills (
+                order_id TEXT PRIMARY KEY,
+                trade_id INTEGER,
+                cumulative_qty INTEGER,
+                cumulative_value REAL,
+                updated_at TEXT
+            )
+        """)
+
+        conn.execute("""
+            INSERT INTO tradefriend_trades (
+                id, symbol, side, entry, sl, trailing_sl, target,
+                qty, initial_qty, remaining_qty, position_value,
+                partial_booked_qty, realized_pnl, status,
+                hold_mode, updated_at
+            )
+            VALUES (
+                1, 'TEST-EQ', 'BUY', 100, 95, 95, 120,
+                5, 5, 5, 500, 0, 0, 'OPEN', 0, CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    trade_repo = TradeRepository.__new__(TradeRepository)
+    trade_repo.db_path = db_path
+
+    def connect():
+        connection = sqlite3.connect(db_path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    trade_repo._connect = connect
+
+    return trade_repo
+
+
+def _run_paper_exit_e2e(tmp_dir, leg_type, exit_price):
+    from unittest.mock import patch
+
+    from core.exit_executor import ExitExecutor
+    from core.order_reconciler import OrderReconciler
+
+    trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
+    order_repo = _create_paper_exit_test_repositories(tmp_dir)
+
+    executor = ExitExecutor(
+        trade_repo=trade_repo,
+        order_repo=order_repo,
+    )
+
+    with patch("config.trading_config.PAPER_TRADE", True):
+        if leg_type == "PARTIAL_EXIT":
+            result = executor.execute_partial_exit(
+                trade_id=1,
+                qty=2,
+                reason="TEST_PARTIAL",
+            )
+        else:
+            result = executor.execute_full_exit(
+                trade_id=1,
+                reason="TEST_FULL",
+            )
+
+    assert result.get("success"), result
+
+    order_id = result["order_id"]
+    order = order_repo.fetch_by_id(order_id)
+
+    assert order is not None
+    assert order["order_mode"] == "PAPER"
+    assert order["leg_type"] == leg_type
+
+    reconciler = OrderReconciler(
+        order_repo=order_repo,
+        trade_repo=trade_repo,
+        status_provider=lambda current_order: {
+            "status": "complete",
+            "filled_qty": int(current_order["qty"]),
+            "avg_price": exit_price,
+        },
+    )
+
+    reconciliation_result = reconciler.reconcile_order(order)
+
+    assert reconciliation_result == "reconciled"
+
+    updated_order = order_repo.fetch_by_id(order_id)
+    updated_trade = trade_repo.fetch_by_id(1)
+
+    assert updated_order["status"] == "FILLED"
+    assert updated_order["filled_qty"] == order["qty"]
+
+    return updated_trade
+
+
+def test_paper_partial_exit_end_to_end():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        trade = _run_paper_exit_e2e(
+            tmp_dir=tmp_dir,
+            leg_type="PARTIAL_EXIT",
+            exit_price=110,
+        )
+
+        assert int(trade["remaining_qty"]) == 3
+        assert float(trade["realized_pnl"]) == 20
+        assert trade["status"] == "PARTIAL"
+
+
+def test_paper_full_exit_end_to_end():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        trade = _run_paper_exit_e2e(
+            tmp_dir=tmp_dir,
+            leg_type="EXIT",
+            exit_price=110,
+        )
+
+        assert int(trade["remaining_qty"]) == 0
+        assert float(trade["realized_pnl"]) == 50
+        assert trade["status"] == "EXITED"
+
+
+def _execute_paper_exit_fill(
+    trade_repo,
+    order_repo,
+    leg_type,
+    qty,
+    price,
+):
+    from core.exit_executor import ExitExecutor
+    from core.order_reconciler import OrderReconciler
+
+    executor = ExitExecutor(
+        trade_repo=trade_repo,
+        order_repo=order_repo,
+    )
+
+    if leg_type == "PARTIAL_EXIT":
+        result = executor.execute_partial_exit(
+            trade_id=1,
+            qty=qty,
+            reason="BATCH3_TEST",
+        )
+    else:
+        result = executor.execute_full_exit(
+            trade_id=1,
+            reason="BATCH3_TEST",
+        )
+
+    assert result.get("success"), result
+
+    order = order_repo.fetch_by_id(result["order_id"])
+
+    assert order is not None
+    assert order["leg_type"] == leg_type
+    assert order["order_mode"] == "PAPER"
+
+    reconciler = OrderReconciler(
+        order_repo=order_repo,
+        trade_repo=trade_repo,
+        status_provider=lambda current_order: {
+            "status": "complete",
+            "filled_qty": int(current_order["qty"]),
+            "avg_price": price,
+        },
+    )
+
+    assert reconciler.reconcile_order(order) == "reconciled"
+
+    return trade_repo.fetch_by_id(1)
+
+
+def test_paper_multiple_partial_exits_sqlite():
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
+        order_repo = _create_paper_exit_test_repositories(tmp_dir)
+
+        with patch("config.trading_config.PAPER_TRADE", True):
+
+            trade = _execute_paper_exit_fill(
+                trade_repo, order_repo,
+                "PARTIAL_EXIT", 2, 110,
+            )
+
+            assert int(trade["remaining_qty"]) == 3
+            assert float(trade["realized_pnl"]) == 20
+            assert trade["status"] == "PARTIAL"
+
+            trade = _execute_paper_exit_fill(
+                trade_repo, order_repo,
+                "PARTIAL_EXIT", 1, 120,
+            )
+
+            assert int(trade["remaining_qty"]) == 2
+            assert float(trade["realized_pnl"]) == 40
+            assert trade["status"] == "PARTIAL"
+
+
+def test_paper_final_exit_after_partial_bookings():
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
+        order_repo = _create_paper_exit_test_repositories(tmp_dir)
+
+        with patch("config.trading_config.PAPER_TRADE", True):
+
+            _execute_paper_exit_fill(
+                trade_repo, order_repo,
+                "PARTIAL_EXIT", 2, 110,
+            )
+
+            _execute_paper_exit_fill(
+                trade_repo, order_repo,
+                "PARTIAL_EXIT", 1, 120,
+            )
+
+            trade = _execute_paper_exit_fill(
+                trade_repo, order_repo,
+                "EXIT", 2, 130,
+            )
+
+            assert int(trade["remaining_qty"]) == 0
+            assert float(trade["realized_pnl"]) == 100
+            assert trade["status"] == "EXITED"
+
+def _create_paper_history_repository(tmp_dir):
+    import os
+    import sqlite3
+    from contextlib import closing
+
+    from repositories.trade_history_repository import TradeHistoryRepository
+
+    db_path = os.path.join(tmp_dir, "trade_history.db")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("""
+            CREATE TABLE tradefriend_trade_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT,
+                entry REAL,
+                sl REAL,
+                target REAL,
+                qty INTEGER,
+                initial_qty INTEGER,
+                exit_price REAL,
+                exit_reason TEXT,
+                position_value REAL,
+                risk_amount REAL,
+                confidence REAL,
+                status TEXT,
+                entry_day TEXT,
+                created_on TEXT,
+                closed_on TEXT,
+                source_trade_id INTEGER
+            )
+        """)
+        conn.commit()
+
+    return TradeHistoryRepository(db_path=db_path)
+
+def _reconcile_paper_exit_with_history(
+    trade_repo,
+    order_repo,
+    history_repo,
+    leg_type,
+    price,
+    qty=None,
+):
+    from core.exit_executor import ExitExecutor
+    from core.order_reconciler import OrderReconciler
+
+    executor = ExitExecutor(
+        trade_repo=trade_repo,
+        order_repo=order_repo,
+    )
+
+    if leg_type == "PARTIAL_EXIT":
+        result = executor.execute_partial_exit(
+            trade_id=1,
+            qty=qty,
+            reason="BATCH4_TEST",
+        )
+    else:
+        result = executor.execute_full_exit(
+            trade_id=1,
+            reason="BATCH4_TEST",
+        )
+
+    assert result.get("success"), result
+
+    order = order_repo.fetch_by_id(result["order_id"])
+    assert order is not None
+
+    reconciler = OrderReconciler(
+        order_repo=order_repo,
+        trade_repo=trade_repo,
+        trade_history_repo=history_repo,
+        status_provider=lambda current_order: {
+            "status": "complete",
+            "filled_qty": int(current_order["qty"]),
+            "avg_price": price,
+        },
+    )
+
+    reconciliation_result = reconciler.reconcile_order(order)
+
+    assert reconciliation_result == "reconciled"
+
+    return reconciler, order
+
+def test_trade_history_full_exit_archival():
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
+        order_repo = _create_paper_exit_test_repositories(tmp_dir)
+        history_repo = _create_paper_history_repository(tmp_dir)
+
+        with patch("config.trading_config.PAPER_TRADE", True):
+            _reconcile_paper_exit_with_history(
+                trade_repo,
+                order_repo,
+                history_repo,
+                "EXIT",
+                130,
+            )
+
+        trade = trade_repo.fetch_by_id(1)
+        history = history_repo.fetch_recent()
+
+        assert trade["status"] == "EXITED"
+        assert int(trade["remaining_qty"]) == 0
+
+        assert history_repo.get_trade_count() == 1
+        assert history[0]["source_trade_id"] == 1
+        assert history[0]["symbol"] == trade["symbol"]
+        assert history[0]["status"] == "EXITED"
+        assert float(history[0]["entry"]) == float(trade["entry"])
+
+def test_trade_history_partial_exit_not_archived():
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
+        order_repo = _create_paper_exit_test_repositories(tmp_dir)
+        history_repo = _create_paper_history_repository(tmp_dir)
+
+        with patch("config.trading_config.PAPER_TRADE", True):
+            _reconcile_paper_exit_with_history(
+                trade_repo,
+                order_repo,
+                history_repo,
+                "PARTIAL_EXIT",
+                110,
+                qty=2,
+            )
+
+        trade = trade_repo.fetch_by_id(1)
+
+        assert trade["status"] == "PARTIAL"
+        assert int(trade["remaining_qty"]) == 3
+        assert history_repo.get_trade_count() == 0
+
+def test_trade_history_archival_retry_no_duplicates():
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
+        order_repo = _create_paper_exit_test_repositories(tmp_dir)
+        history_repo = _create_paper_history_repository(tmp_dir)
+
+        with patch("config.trading_config.PAPER_TRADE", True):
+            reconciler, order = _reconcile_paper_exit_with_history(
+                trade_repo,
+                order_repo,
+                history_repo,
+                "EXIT",
+                130,
+            )
+
+        assert history_repo.get_trade_count() == 1
+
+        # Simulate repeated archival attempts after reconciliation.
+        assert reconciler._archive_if_fully_closed(1) is True
+        assert reconciler._archive_if_fully_closed(1) is True
+
+        assert history_repo.get_trade_count() == 1        
+
+def test_trade_history_requires_source_trade_id():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        history_repo = _create_paper_history_repository(tmp_dir)
+
+        try:
+            history_repo.archive_trade({
+                "symbol": "TEST",
+                "status": "EXITED",
+            })
+        except ValueError as exc:
+            assert "Source trade ID" in str(exc)
+        else:
+            raise AssertionError(
+                "Archival should reject a missing source trade ID."
+            )
+
 def main():
     print("=" * 55)
     print("TRADEMADEEASY - CENTRAL VERIFICATION")
     print("=" * 55)
 
     check("Angel One client", test_angel_client)
+    check("NSE historical pagination",test_nse_historical_pagination)
+
+    check("NSE candle normalization",test_nse_candle_normalization)
     check("Market data provider", test_market_data_provider)
     check("Trade repository methods", test_trade_repository)
     check("Trade repository ATR persistence", test_trade_repository_atr_persistence)
@@ -971,7 +1969,19 @@ def main():
     check("Trailing stop manager", test_trailing_stop_manager)
     check("Trade monitor + trailing integration", test_trade_monitor_trailing_integration)
     check("Partial exit P&L accounting", test_partial_exit_accounting)
+    check("PAPER monitoring mode gate", test_paper_monitoring_mode_gate)
+    check("PAPER monitoring orchestration", test_paper_monitoring_orchestration)
+    check("PAPER partial exit end-to-end", test_paper_partial_exit_end_to_end)
+    check("PAPER full exit end-to-end", test_paper_full_exit_end_to_end)
     check("Trade scheduler", test_trade_scheduler)
+    check("PAPER partial exit SQLite", test_paper_partial_exit_sqlite)
+    check("PAPER multiple partial exits SQLite", test_paper_multiple_partial_exits_sqlite)
+    check("PAPER final exit after partial bookings", test_paper_final_exit_after_partial_bookings)
+    check("PAPER full exit SQLite", test_paper_full_exit_sqlite)
+    check("Trade history full exit archival", test_trade_history_full_exit_archival)
+    check("Trade history partial exit protection", test_trade_history_partial_exit_not_archived)
+    check("Trade history archival retry idempotency", test_trade_history_archival_retry_no_duplicates)
+    check("Trade history source ID validation", test_trade_history_requires_source_trade_id)
     check("Order capital accounting", test_order_capital_accounting)
     check("Order reconciler capital integration",test_order_reconciler_capital_integration)
     check("Scheduler PAPER mode protection",test_scheduler_paper_mode_reconciliation_protection)
@@ -999,6 +2009,25 @@ def main():
         "Trade monitor four-stage booking",
         test_trade_monitor_four_stage_booking
     )   
+
+    import os
+
+    if os.environ.get("RUN_NSE_LIVE_TEST") == "1":
+        check(
+            "NSE live five-symbol historical retrieval",
+            test_nse_live_history
+        )
+    else:
+        print("[SKIP] NSE live test - not enabled")
+
+    if os.environ.get("RUN_NSE_STOCK_MASTER_TEST") == "1":
+        check(
+            "NSE live stock-master ten-symbol retrieval",
+            test_nse_live_stock_master
+        )
+    else:
+        print("[SKIP] NSE stock-master test - not enabled")
+
     print("\n" + "=" * 55)
     print(f"PASSED: {passed}")
     print(f"FAILED: {failed}")
@@ -2464,6 +3493,229 @@ def test_trailing_stop_manager():
 
     return True
 
+def test_paper_monitoring_mode_gate():
+    import core.trade_scheduler as scheduler_module
+    from unittest.mock import patch
+
+    original_paper_mode = scheduler_module.trading_config.PAPER_TRADE
+
+    try:
+        scheduler_module.trading_config.PAPER_TRADE = False
+
+        scheduler = scheduler_module.TradeScheduler.__new__(
+            scheduler_module.TradeScheduler
+        )
+
+        # Repositories must not be initialized when PAPER mode is disabled.
+        with patch.object(
+            scheduler_module,
+            "StockRepository",
+            side_effect=AssertionError(
+                "Repository initialized while PAPER mode is disabled"
+            ),
+        ):
+            result = scheduler._run_paper_trade_monitoring()
+
+        assert result["status"] == "DISABLED"
+        assert result["reason"] == "PAPER_MODE_NOT_ENABLED"
+
+    finally:
+        scheduler_module.trading_config.PAPER_TRADE = original_paper_mode
+
+
+def test_paper_monitoring_orchestration():
+    from unittest.mock import MagicMock, patch
+    import core.trade_scheduler as scheduler_module
+
+    original_paper = scheduler_module.trading_config.PAPER_TRADE
+
+    class FakeRepository:
+        def close(self):
+            pass
+
+    class FakeAngelClient:
+        def login(self):
+            return True
+
+        def is_connected(self):
+            return True
+
+        def logout(self):
+            pass
+
+    class FakeOrderRepository(FakeRepository):
+        def __init__(self):
+            self.orders = [
+                {
+                    "id": 101,
+                    "trade_id": 1,
+                    "qty": 2,
+                    "leg_type": "PARTIAL_EXIT",
+                    "broker": "PAPER",
+                    "order_mode": "PAPER",
+                    "status": "PENDING",
+                },
+                {
+                    "id": 102,
+                    "trade_id": 2,
+                    "qty": 5,
+                    "leg_type": "EXIT",
+                    "broker": "PAPER",
+                    "order_mode": "PAPER",
+                    "status": "PENDING",
+                },
+            ]
+            self.fetch_count = 0
+
+        def fetch_pending_paper_reconciliation(self):
+            self.fetch_count += 1
+            if self.fetch_count == 1:
+                return []
+            return self.orders
+
+    class FakeExitExecutor:
+        def __init__(self, *args, **kwargs):
+            self.partial_calls = []
+            self.full_calls = []
+
+        def execute_partial_exit(self, trade_id, qty, reason):
+            self.partial_calls.append((trade_id, qty, reason))
+            return {
+                "success": True,
+                "order_id": 101,
+                "trade_id": trade_id,
+                "leg_type": "PARTIAL_EXIT",
+                "qty": qty,
+                "status": "PENDING",
+                "order_mode": "PAPER",
+                "reason": reason,
+            }
+
+        def execute_full_exit(self, trade_id, reason):
+            self.full_calls.append((trade_id, reason))
+            return {
+                "success": True,
+                "order_id": 102,
+                "trade_id": trade_id,
+                "leg_type": "EXIT",
+                "qty": 5,
+                "status": "PENDING",
+                "order_mode": "PAPER",
+                "reason": reason,
+            }
+
+    class FakeReconciler:
+        instances = []
+
+        def __init__(
+            self,
+            order_repo,
+            trade_repo,
+            status_provider,
+            settings_repo=None,
+            trade_history_repo=None,
+        ):
+            self.status_provider = status_provider
+            self.reconciled = []
+            FakeReconciler.instances.append(self)
+
+        def reconcile_order(self, order):
+            result = self.status_provider(order)
+            self.reconciled.append((order, result))
+            return result
+
+    try:
+        scheduler_module.trading_config.PAPER_TRADE = True
+
+        stock_repo = FakeRepository()
+        trade_repo = FakeRepository()
+        trade_repo.fetch_open_trades = MagicMock(
+            return_value=[{"id": 1}, {"id": 2}]
+        )
+
+        order_repo = FakeOrderRepository()
+        settings_repo = FakeRepository()
+        settings_repo.connection = MagicMock()
+        history_repo = FakeRepository()
+
+        monitor = MagicMock()
+        monitor.monitor_open_trades.return_value = [
+            {
+                "trade_id": 1,
+                "ltp": 125.0,
+                "partial_booking": {
+                    "quantity": 2,
+                    "reason": "PARTIAL_EXIT_25",
+                },
+                "exit_signal": "PARTIAL_EXIT_25",
+            },
+            {
+                "trade_id": 2,
+                "ltp": 200.0,
+                "partial_booking": None,
+                "exit_signal": "TARGET_HIT_FULL",
+            },
+        ]
+
+        exit_executor = FakeExitExecutor()
+
+        FakeReconciler.instances.clear()
+
+        with (
+            patch.object(scheduler_module, "StockRepository",
+                         return_value=stock_repo),
+            patch.object(scheduler_module, "TradeRepository",
+                         return_value=trade_repo),
+            patch.object(scheduler_module, "OrderRepository",
+                         return_value=order_repo),
+            patch.object(scheduler_module, "SettingsRepository",
+                         return_value=settings_repo),
+            patch.object(scheduler_module, "TradeHistoryRepository",
+                         return_value=history_repo),
+            patch.object(scheduler_module, "AngelOneClient",
+                         return_value=FakeAngelClient()),
+            patch.object(scheduler_module, "MarketDataProvider"),
+            patch.object(scheduler_module, "TrailingStopManager"),
+            patch.object(scheduler_module, "TradeMonitor",
+                         return_value=monitor),
+            patch.object(scheduler_module, "ExitExecutor",
+                         return_value=exit_executor),
+            patch.object(scheduler_module, "OrderReconciler",
+                         FakeReconciler),
+        ):
+            result = (
+                scheduler_module.TradeScheduler
+                ._run_paper_trade_monitoring()
+            )
+
+        assert result["status"] == "COMPLETED"
+        assert result["monitored"] == 2
+        assert result["exit_orders_created"] == 2
+        assert result["new_paper_fills"] == 2
+
+        assert exit_executor.partial_calls == [
+            (1, 2, "PARTIAL_EXIT_25")
+        ]
+        assert exit_executor.full_calls == [
+            (2, "TARGET_HIT_FULL")
+        ]
+
+        assert len(FakeReconciler.instances) == 1
+        reconciled = FakeReconciler.instances[0].reconciled
+        assert len(reconciled) == 2
+
+        assert reconciled[0][1]["avg_price"] == 125.0
+        assert reconciled[1][1]["avg_price"] == 200.0
+
+        print("PAPER partial exit orchestration: OK")
+        print("PAPER full exit orchestration: OK")
+        print("PAPER simulated fill reconciliation: OK")
+        print("PAPER LTP-based fill prices: OK")
+
+    finally:
+        scheduler_module.trading_config.PAPER_TRADE = original_paper
+
+
 def test_trade_scheduler():
     from datetime import datetime, timedelta
     from unittest.mock import patch
@@ -2754,6 +4006,207 @@ def test_trade_scheduler():
     print("NOT_SCHEDULED retry and completion handling: OK")
 
     print("[PASS] Trade scheduler")
+
+def _create_paper_exit_test_repositories(tmp):
+    import sqlite3
+    from pathlib import Path
+
+    from repositories.order_repository import OrderRepository
+
+    order_db = str(Path(tmp) / "orders.db")
+    audit_db = str(Path(tmp) / "audit.db")
+
+    conn = sqlite3.connect(order_db)
+    try:
+        conn.execute("""
+            CREATE TABLE tradefriend_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trade_id INTEGER NOT NULL,
+                broker TEXT NOT NULL,
+                broker_order_id TEXT NOT NULL,
+                broker_unique_id TEXT,
+                leg_type TEXT NOT NULL,
+                order_mode TEXT NOT NULL,
+                side TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                filled_qty INTEGER DEFAULT 0,
+                avg_price REAL DEFAULT 0,
+                status TEXT NOT NULL,
+                rejection_reason TEXT,
+                recon_retry_count INTEGER DEFAULT 0,
+                recon_error TEXT,
+                last_reconciled_at TEXT,
+                created_on TEXT NOT NULL,
+                updated_on TEXT NOT NULL
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+    conn = sqlite3.connect(audit_db)
+    try:
+        conn.execute("""
+            CREATE TABLE tradefriend_order_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trade_id INTEGER,
+                symbol TEXT NOT NULL,
+                broker TEXT NOT NULL,
+                order_mode TEXT NOT NULL,
+                side TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                resolved_id TEXT,
+                exchange TEXT,
+                product TEXT,
+                order_type TEXT,
+                request_payload TEXT,
+                response_payload TEXT,
+                status TEXT NOT NULL,
+                error_message TEXT,
+                created_on TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+    return OrderRepository(
+        db_path=order_db,
+        audit_db_path=audit_db,
+    )
+
+def test_paper_partial_exit_sqlite():
+    import json
+    import tempfile
+    from unittest.mock import patch
+
+    import config.trading_config as trading_config
+    from core.exit_executor import ExitExecutor
+
+    class FakeTradeRepository:
+        def fetch_by_id(self, trade_id):
+            return {
+                "id": trade_id,
+                "symbol": "TEST-EQ",
+                "side": "BUY",
+                "status": "OPEN",
+                "remaining_qty": 5,
+            }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        order_repo = _create_paper_exit_test_repositories(tmp)
+
+        try:
+            executor = ExitExecutor(
+                FakeTradeRepository(),
+                order_repo,
+            )
+
+            with patch.object(
+                trading_config, "PAPER_TRADE", True
+            ):
+                result = executor.execute_partial_exit(
+                    1, 2, reason="TEST_PARTIAL"
+                )
+
+            assert result["success"] is True
+            assert result["leg_type"] == "PARTIAL_EXIT"
+            assert result["side"] == "SELL"
+            assert result["qty"] == 2
+            assert result["status"] == "PENDING"
+            assert result["order_mode"] == "PAPER"
+
+            order = order_repo.fetch_by_id(result["order_id"])
+
+            assert order is not None
+            assert order["broker"] == "PAPER"
+            assert order["broker_order_id"] == result["broker_order_id"]
+            assert order["leg_type"] == "PARTIAL_EXIT"
+            assert order["side"] == "SELL"
+            assert order["qty"] == 2
+            assert order["filled_qty"] == 0
+            assert order["status"] == "PENDING"
+
+            audits = order_repo.fetch_audit_by_trade(1)
+
+            assert len(audits) == 1
+            assert audits[0]["broker"] == "PAPER"
+            assert audits[0]["status"] == "PENDING"
+            assert audits[0]["qty"] == 2
+
+            payload = json.loads(audits[0]["request_payload"])
+            assert payload["leg_type"] == "PARTIAL_EXIT"
+            assert payload["reason"] == "TEST_PARTIAL"
+
+        finally:
+            order_repo.close()
+
+
+def test_paper_full_exit_sqlite():
+    import json
+    import tempfile
+    from unittest.mock import patch
+
+    import config.trading_config as trading_config
+    from core.exit_executor import ExitExecutor
+
+    class FakeTradeRepository:
+        def fetch_by_id(self, trade_id):
+            return {
+                "id": trade_id,
+                "symbol": "TEST-EQ",
+                "side": "BUY",
+                "status": "PARTIAL",
+                "remaining_qty": 3,
+            }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        order_repo = _create_paper_exit_test_repositories(tmp)
+
+        try:
+            executor = ExitExecutor(
+                FakeTradeRepository(),
+                order_repo,
+            )
+
+            with patch.object(
+                trading_config, "PAPER_TRADE", True
+            ):
+                result = executor.execute_full_exit(
+                    1, reason="TEST_FULL"
+                )
+
+            assert result["success"] is True
+            assert result["leg_type"] == "EXIT"
+            assert result["side"] == "SELL"
+            assert result["qty"] == 3
+            assert result["status"] == "PENDING"
+            assert result["order_mode"] == "PAPER"
+
+            order = order_repo.fetch_by_id(result["order_id"])
+
+            assert order is not None
+            assert order["broker"] == "PAPER"
+            assert order["broker_order_id"] == result["broker_order_id"]
+            assert order["leg_type"] == "EXIT"
+            assert order["side"] == "SELL"
+            assert order["qty"] == 3
+            assert order["filled_qty"] == 0
+            assert order["status"] == "PENDING"
+
+            audits = order_repo.fetch_audit_by_trade(1)
+
+            assert len(audits) == 1
+            assert audits[0]["broker"] == "PAPER"
+            assert audits[0]["status"] == "PENDING"
+            assert audits[0]["qty"] == 3
+
+            payload = json.loads(audits[0]["request_payload"])
+            assert payload["leg_type"] == "EXIT"
+            assert payload["reason"] == "TEST_FULL"
+
+        finally:
+            order_repo.close()
 
 if __name__ == "__main__":
     main()
