@@ -52,6 +52,9 @@ class TradeRepository:
             "atr": "REAL",
             "partial_booked_qty": "INTEGER NOT NULL DEFAULT 0",
             "realized_pnl": "REAL NOT NULL DEFAULT 0",
+            "exit_proceeds": "REAL NOT NULL DEFAULT 0",
+            "exit_reason": "TEXT",
+            "closed_on": "TEXT",
         }
 
         with closing(self._connect()) as conn:
@@ -82,7 +85,6 @@ class TradeRepository:
             )
 
             conn.commit()
-
     # Kept for compatibility with existing code/tests.
     def _ensure_atr_column(self):
         self._ensure_columns()
@@ -508,6 +510,7 @@ class TradeRepository:
         cumulative_avg_price,
         leg_type,
         order_complete=False,
+        exit_reason=None,
     ):
         """
         Apply cumulative broker exit fills exactly once.
@@ -549,7 +552,7 @@ class TradeRepository:
                 int(ledger["cumulative_qty"]) if ledger else 0
             )
             previous_value = (
-                float(ledger["cumulative_value"]) if ledger else 0.0
+                round(float(ledger["cumulative_value"] or 0), 2) if ledger else 0.0
             )
 
             if ledger and int(ledger["trade_id"]) != trade_id:
@@ -594,11 +597,9 @@ class TradeRepository:
 
             incremental_qty = cumulative_qty - previous_qty
 
-            cumulative_value = (
-                cumulative_qty * cumulative_avg_price
-            )
+            cumulative_value = round(cumulative_qty * cumulative_avg_price, 2)
 
-            incremental_value = cumulative_value - previous_value
+            incremental_value = round(cumulative_value - previous_value, 2)
 
             if incremental_value <= 0:
                 raise ValueError("Invalid incremental fill value.")
@@ -671,6 +672,17 @@ class TradeRepository:
                 SET remaining_qty = ?,
                     partial_booked_qty = ?,
                     realized_pnl = ?,
+                    exit_proceeds = COALESCE(exit_proceeds, 0) + ?,
+                    exit_reason = CASE
+                        WHEN ? = 0 THEN COALESCE(?, exit_reason)
+                        ELSE exit_reason
+                    END,
+                    closed_on = CASE
+                        WHEN ? = 0 THEN COALESCE(
+                            closed_on, CURRENT_TIMESTAMP
+                        )
+                        ELSE closed_on
+                    END,
                     position_value = ?,
                     status = ?,
                     hold_mode = ?,
@@ -683,6 +695,10 @@ class TradeRepository:
                     new_remaining,
                     new_booked_qty,
                     round(new_realized_pnl, 2),
+                    round(incremental_value, 2),
+                    new_remaining,
+                    exit_reason,
+                    new_remaining,
                     round(new_remaining * entry, 2),
                     new_status,
                     hold_mode,
@@ -690,7 +706,6 @@ class TradeRepository:
                     remaining_qty,
                 ),
             )
-
             if cursor.rowcount != 1:
                 raise RuntimeError(
                     f"Could not apply exit fill for trade {trade_id}."

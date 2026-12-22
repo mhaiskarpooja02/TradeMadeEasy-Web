@@ -1,3 +1,4 @@
+
 import logging
 import threading
 import time
@@ -10,6 +11,7 @@ from core.daily_scanner import DailyScanner
 from core.decision_runner import DecisionRunner
 from core.morning_confirmation import MorningConfirmation
 from core.order_reconciler import OrderReconciler
+from core.trade_finalizer import TradeFinalizer
 from core.trade_monitor import TradeMonitor
 from core.exit_executor import ExitExecutor
 from core.trailing_stop_manager import TrailingStopManager
@@ -23,6 +25,7 @@ from repositories.stock_repository import StockRepository
 from repositories.trade_repository import TradeRepository
 from repositories.settings_repository import SettingsRepository
 from repositories.trade_history_repository import TradeHistoryRepository
+
 
 from utils.trading_time import current_market_time, is_trading_day
 
@@ -197,6 +200,12 @@ class TradeScheduler:
         trade_repo = TradeRepository()
         settings_repo = SettingsRepository()
         trade_history_repo = TradeHistoryRepository()
+
+        trade_finalizer = TradeFinalizer(
+            trade_repo=trade_repo,
+            trade_history_repo=trade_history_repo,
+        )
+
         angel_client = AngelOneClient()
 
         try:
@@ -212,7 +221,7 @@ class TradeScheduler:
                 trade_repo=trade_repo,
                 status_provider=status_provider,
                 settings_repo=settings_repo,
-                trade_history_repo=trade_history_repo,
+                trade_finalizer=trade_finalizer,
             )
 
             return reconciler.reconcile_pending()
@@ -265,6 +274,12 @@ class TradeScheduler:
         order_repo = OrderRepository()
         settings_repo = SettingsRepository()
         trade_history_repo = TradeHistoryRepository()
+
+        trade_finalizer = TradeFinalizer(
+            trade_repo=trade_repo,
+            trade_history_repo=trade_history_repo,
+        )
+
         angel_client = AngelOneClient()
 
         try:
@@ -334,7 +349,7 @@ class TradeScheduler:
                     "avg_price": prices[int(order["trade_id"])],
                 },
                 settings_repo=settings_repo,
-                trade_history_repo=trade_history_repo,
+                trade_finalizer=trade_finalizer,
             )
 
             # Fetch pending PAPER exit orders from before this cycle.
