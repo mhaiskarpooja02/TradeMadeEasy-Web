@@ -37,11 +37,55 @@ def test_angel_client():
 
 
 def test_market_data_provider():
-    from providers.market_data_provider import MarketDataProvider
+    from unittest.mock import patch
+    from providers.nse_quote_provider import NSEQuoteProvider
 
-    assert callable(MarketDataProvider.get_ltp)
-    assert callable(MarketDataProvider.get_historical_data)
+    provider = NSEQuoteProvider()
 
+    fake_quote = {
+        "symbol": "RELIANCE",
+        "ltp": 1450.50,
+        "lastUpdateTime": "2026-12-23 10:30:00",
+    }
+
+    with patch.object(
+        NSEQuoteProvider,
+        "_fetch_quote",
+        return_value=fake_quote,
+    ) as fetch_quote:
+
+        result = provider.get_ltp(
+            exchange="NSE",
+            trading_symbol="RELIANCE",
+            symbol_token="2885",
+        )
+
+    assert result["ltp"] == 1450.50
+    assert result["symbol"] == "RELIANCE"
+    assert result["source"] == "NIFTYTERMINAL_NSE"
+    assert result["retrieved_at"]
+    assert result["exchange_timestamp"] == "2026-12-23 10:30:00"
+
+    fetch_quote.assert_called_once_with("RELIANCE")
+
+    # Unsupported exchange must be rejected.
+    try:
+        provider.get_ltp("BSE", "RELIANCE")
+        raise AssertionError("Unsupported exchange was not rejected")
+    except ValueError:
+        pass
+
+    # Empty symbol must be rejected.
+    try:
+        provider.get_ltp("NSE", "")
+        raise AssertionError("Empty symbol was not rejected")
+    except ValueError:
+        pass
+
+    print("NiftyTerminal LTP retrieval: OK")
+    print("Quote source and timestamp: OK")
+    print("Exchange validation: OK")
+    print("Empty symbol validation: OK")
 
 def test_trade_repository():
     from repositories.trade_repository import TradeRepository
@@ -160,6 +204,7 @@ def test_existing_core_imports():
     assert DecisionEngine
     assert DecisionRunner
 
+
 def test_risk_cap_100():
     from core.risk_manager import RiskManager
 
@@ -173,14 +218,16 @@ def test_risk_cap_100():
             }
 
     class FakeTradeRepository:
-        def count_open_trades(self):
+        def count_open_trades(self, exclude_trade_id=None):
             return 0
 
-        def sum_open_position_value(self):
+        def sum_open_position_value(self, exclude_trade_id=None):
             return 0
 
     manager = RiskManager(FakeSettingsRepository())
 
+    # ₹10 risk per share: maximum risk quantity = 10.
+    # Four-way exit rule rounds quantity down to 8.
     allowed, message, quantity = manager.can_take_trade(
         trade_repo=FakeTradeRepository(),
         position_value=10000,
@@ -190,7 +237,7 @@ def test_risk_cap_100():
     )
 
     assert allowed is True, message
-    assert quantity == 10, f"Expected 10 shares, received {quantity}"
+    assert quantity == 8, f"Expected 8 shares, received {quantity}"
 
     actual_risk = (200 - 190) * quantity
 
@@ -202,8 +249,7 @@ def test_risk_cap_100():
     print(f"Maximum permitted quantity: {quantity}")
     print(f"Maximum calculated loss: INR {actual_risk}")
 
-    # Verify that a tighter stop-loss permits more shares,
-    # but still cannot exceed the ₹100 risk budget.
+    # Tighter stop-loss: ₹5 risk per share.
     allowed, message, quantity = manager.can_take_trade(
         trade_repo=FakeTradeRepository(),
         position_value=10000,
@@ -667,7 +713,7 @@ def test_scheduler_reconciliation_blocked_modes():
             result = scheduler_module.TradeScheduler._run_order_reconciliation()
 
             assert result["status"] == "DISABLED"
-            assert result["reason"] == "PAPER_MODE"
+            assert result["reason"] == "LIVE_TRADING_NOT_ENABLED"
 
     print("PAPER mode broker construction blocked: OK")
     print("Live-disabled broker construction blocked: OK")
@@ -682,44 +728,45 @@ def test_scheduler_reconciliation_success():
     angel_client.is_connected.return_value = True
 
     expected_result = {
-        "total": 3,
+        "status": "COMPLETED",
+        "pending_orders": 3,
         "reconciled": 3,
-        "failed": 0,
+        "errors": 0,
     }
 
+    pending_orders = [
+        {"id": 1},
+        {"id": 2},
+        {"id": 3},
+    ]
+
     reconciler = MagicMock()
-    reconciler.reconcile_pending.return_value = expected_result
 
     with patch.object(
-        scheduler_module.trading_config,
-        "PAPER_TRADE",
-        False,
+        scheduler_module.trading_config, "PAPER_TRADE", False
     ), patch.object(
-        scheduler_module.trading_config,
-        "LIVE_TRADING_ENABLED",
-        True,
+        scheduler_module.trading_config, "LIVE_TRADING_ENABLED", True
     ), patch.object(
-        scheduler_module,
-        "OrderRepository",
+        scheduler_module, "OrderRepository"
     ) as order_repo, patch.object(
-        scheduler_module,
-        "TradeRepository",
-    ) as trade_repo, patch.object(
-        scheduler_module,
-        "SettingsRepository",
-        return_value=settings_repo,
+        scheduler_module, "TradeRepository"
     ), patch.object(
-        scheduler_module,
-        "AngelOneClient",
-        return_value=angel_client,
+        scheduler_module, "SettingsRepository", return_value=settings_repo
     ), patch.object(
-        scheduler_module,
-        "AngelOrderStatusProvider",
+        scheduler_module, "TradeHistoryRepository"
+    ), patch.object(
+        scheduler_module, "TradeFinalizer"
+    ), patch.object(
+        scheduler_module, "AngelOneClient", return_value=angel_client
+    ), patch.object(
+        scheduler_module, "AngelOrderStatusProvider"
     ) as provider, patch.object(
-        scheduler_module,
-        "OrderReconciler",
-        return_value=reconciler,
+        scheduler_module, "OrderReconciler", return_value=reconciler
     ) as reconciler_class:
+
+        order_repo.return_value.fetch_pending_reconciliation.return_value = (
+            pending_orders
+        )
 
         result = scheduler_module.TradeScheduler._run_order_reconciliation()
 
@@ -731,19 +778,15 @@ def test_scheduler_reconciliation_success():
 
     settings_repo.connection.close.assert_called_once()
 
-    order_repo.assert_called_once_with()
-    trade_repo.assert_called_once_with()
-
     provider.assert_called_once_with(angel_client)
-
     reconciler_class.assert_called_once()
-    reconciler.reconcile_pending.assert_called_once()
+
+    assert reconciler.reconcile_order.call_count == 3
 
     print("Mocked Angel One connection: OK")
-    print("Order reconciliation execution: OK")
+    print("Three pending orders reconciled individually: OK")
     print("Settings connection cleanup: OK")
     print("Angel One logout: OK")
-
 
 def test_scheduler_reconciliation_connection_failure():
     from unittest.mock import MagicMock, patch
@@ -2452,9 +2495,17 @@ def test_daily_scanner_batch():
         def __init__(self):
             self.saved = []
 
+        def fetch_all(self):
+            return []
+
+
         def upsert(self, **kwargs):
             self.saved.append(kwargs)
             return True
+
+    class FakeTradeRepository:
+        def fetch_active_trades(self):
+            return []
 
     class FakePlanRepository:
         def __init__(self):
@@ -3756,7 +3807,7 @@ def test_paper_monitoring_orchestration():
                          return_value=history_repo),
             patch.object(scheduler_module, "AngelOneClient",
                          return_value=FakeAngelClient()),
-            patch.object(scheduler_module, "MarketDataProvider"),
+            patch.object(scheduler_module, "NSEQuoteProvider"),
             patch.object(scheduler_module, "TrailingStopManager"),
             patch.object(scheduler_module, "TradeMonitor",
                          return_value=monitor),

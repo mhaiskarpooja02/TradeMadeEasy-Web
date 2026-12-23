@@ -78,6 +78,7 @@ class NSEHistoricalProvider:
                 "NSE MCP returned invalid JSON."
             ) from exc
 
+
     @staticmethod
     def _extract_records(payload):
 
@@ -85,6 +86,11 @@ class NSEHistoricalProvider:
             return payload, None
 
         if not isinstance(payload, dict):
+            logger.error(
+                "NSE RESPONSE | Unexpected payload type=%s | Payload=%r",
+                type(payload).__name__,
+                payload,
+            )
             raise RuntimeError(
                 "Unexpected NSE historical response structure."
             )
@@ -94,18 +100,38 @@ class NSEHistoricalProvider:
             historical = payload["HISTORICAL_DATA"]
 
             if not isinstance(historical, dict):
+                logger.error(
+                    "NSE RESPONSE | Invalid HISTORICAL_DATA type=%s | "
+                    "Payload=%r",
+                    type(historical).__name__,
+                    historical,
+                )
                 raise RuntimeError(
                     "Invalid HISTORICAL_DATA response."
                 )
 
             if historical.get("status") not in (None, "SUCCESS"):
+                logger.error(
+                    "NSE RESPONSE | Historical request status=%s | "
+                    "Response=%r",
+                    historical.get("status"),
+                    historical,
+                )
                 raise RuntimeError(
                     f"NSE historical request failed: {historical}"
                 )
 
             payload = historical.get("data")
 
+        if isinstance(payload, list):
+            return payload, None
+
         if not isinstance(payload, dict):
+            logger.error(
+                "NSE RESPONSE | Invalid data payload type=%s | Payload=%r",
+                type(payload).__name__,
+                payload,
+            )
             raise RuntimeError(
                 "NSE historical data payload is invalid."
             )
@@ -116,6 +142,12 @@ class NSEHistoricalProvider:
         records = payload.get("data")
 
         if not isinstance(records, list):
+            logger.error(
+                "NSE RESPONSE | Unexpected historical format | "
+                "Keys=%s | Payload=%r",
+                list(payload.keys()),
+                payload,
+            )
             raise RuntimeError(
                 "NSE historical records were not returned as a list."
             )
@@ -123,6 +155,8 @@ class NSEHistoricalProvider:
         next_end_date = payload.get("next_end_date")
 
         return records, next_end_date
+
+
 
     @staticmethod
     def _convert_record(record):

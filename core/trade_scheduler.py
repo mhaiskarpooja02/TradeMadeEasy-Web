@@ -1,4 +1,3 @@
-
 import logging
 import threading
 import time
@@ -18,14 +17,13 @@ from core.trailing_stop_manager import TrailingStopManager
 
 from providers.angel_client import AngelOneClient
 from providers.angel_order_status_provider import AngelOrderStatusProvider
-from providers.market_data_provider import MarketDataProvider
+from providers.nse_quote_provider import NSEQuoteProvider
 
 from repositories.order_repository import OrderRepository
 from repositories.stock_repository import StockRepository
 from repositories.trade_repository import TradeRepository
 from repositories.settings_repository import SettingsRepository
 from repositories.trade_history_repository import TradeHistoryRepository
-
 
 from utils.trading_time import current_market_time, is_trading_day
 
@@ -43,6 +41,9 @@ class TradeScheduler:
 
     MARKET_START = clock_time(9, 15)
     MARKET_END = clock_time(15, 30)
+
+    EOD_REPORT_START = clock_time(15, 35)
+    EOD_REPORT_END = clock_time(18, 55)
 
     MONITOR_INTERVAL_SECONDS = 30
     RETRY_DELAY_SECONDS = 60
@@ -74,6 +75,7 @@ class TradeScheduler:
         self._completed = {
             "daily_scan": None,
             "decision": None,
+            "eod_reports": None,
         }
 
         self._next_retry = {}
@@ -142,6 +144,7 @@ class TradeScheduler:
         try:
             result = target()
 
+            # Morning confirmation: retry when not yet scheduled.
             if (
                 name.startswith("morning_confirmation_")
                 and isinstance(result, dict)
@@ -163,6 +166,39 @@ class TradeScheduler:
                 )
                 return
 
+            # Daily scanner: PARTIAL and FAILED must remain retryable.
+            if name == "daily_scan":
+                scan_status = (
+                    str(
+                        result.get(
+                            "scan_status",
+                            result.get("status", ""),
+                        )
+                    ).upper()
+                    if isinstance(result, dict)
+                    else "FAILED"
+                )
+
+                if scan_status != "COMPLETED":
+                    error_message = (
+                        f"Daily scan returned status: {scan_status}"
+                    )
+
+                    with self._lock:
+                        self._last_results[name] = result
+                        self._last_errors[name] = error_message
+                        self._next_retry[name] = (
+                            time.monotonic()
+                            + self.RETRY_DELAY_SECONDS
+                        )
+
+                    logger.warning(
+                        "%s; daily scan will be retried.",
+                        error_message,
+                    )
+                    return
+
+            # Successful job completion.
             with self._lock:
                 self._last_results[name] = result
                 self._last_errors.pop(name, None)
@@ -185,83 +221,12 @@ class TradeScheduler:
                 self._running_jobs.discard(name)
 
     @staticmethod
-    def _run_order_reconciliation():
-        # Never connect to the broker for reconciliation in PAPER mode.
-        if (
-            trading_config.PAPER_TRADE
-            or not trading_config.LIVE_TRADING_ENABLED
-        ):
-            return {
-                "status": "DISABLED",
-                "reason": "PAPER_MODE",
-            }
-
-        order_repo = OrderRepository()
-        trade_repo = TradeRepository()
-        settings_repo = SettingsRepository()
-        trade_history_repo = TradeHistoryRepository()
-
-        trade_finalizer = TradeFinalizer(
-            trade_repo=trade_repo,
-            trade_history_repo=trade_history_repo,
-        )
-
-        angel_client = AngelOneClient()
-
-        try:
-            angel_client.login()
-
-            if not angel_client.is_connected():
-                raise RuntimeError("Angel One connection failed.")
-
-            status_provider = AngelOrderStatusProvider(angel_client)
-
-            reconciler = OrderReconciler(
-                order_repo=order_repo,
-                trade_repo=trade_repo,
-                status_provider=status_provider,
-                settings_repo=settings_repo,
-                trade_finalizer=trade_finalizer,
-            )
-
-            return reconciler.reconcile_pending()
-
-        finally:
-            try:
-                settings_repo.connection.close()
-            except Exception:
-                logger.exception("Settings repository cleanup failed")
-
-            for repository in (
-                order_repo,
-                trade_repo,
-                trade_history_repo,
-            ):
-                close = getattr(repository, "close", None)
-
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        logger.exception(
-                            "Repository cleanup failed: %s",
-                            type(repository).__name__,
-                        )
-
-            try:
-                angel_client.logout()
-            except Exception:
-                logger.exception(
-                    "Angel One logout failed after reconciliation"
-                )
-
-    @staticmethod
     def _run_paper_trade_monitoring():
         """
         Monitor open PAPER trades and simulate exit fills.
 
-        Angel One is used only for market data.
-        No Angel One order API is called here.
+        NSEQuoteProvider supplies market prices.
+        No Angel One connection or order API is used.
         """
         if not trading_config.PAPER_TRADE:
             return {
@@ -275,14 +240,12 @@ class TradeScheduler:
         settings_repo = SettingsRepository()
         trade_history_repo = TradeHistoryRepository()
 
-        trade_finalizer = TradeFinalizer(
-            trade_repo=trade_repo,
-            trade_history_repo=trade_history_repo,
-        )
-
-        angel_client = AngelOneClient()
-
         try:
+            trade_finalizer = TradeFinalizer(
+                trade_repo=trade_repo,
+                trade_history_repo=trade_history_repo,
+            )
+
             open_trades = trade_repo.fetch_open_trades()
 
             if not open_trades:
@@ -294,15 +257,7 @@ class TradeScheduler:
                     "message": "No open trades to monitor.",
                 }
 
-            # Connect only for market data.
-            angel_client.login()
-
-            if not angel_client.is_connected():
-                raise RuntimeError(
-                    "Angel One market-data connection failed."
-                )
-
-            market_data_provider = MarketDataProvider(angel_client)
+            market_data_provider = NSEQuoteProvider()
 
             trailing_manager = TrailingStopManager(trade_repo)
 
@@ -320,7 +275,7 @@ class TradeScheduler:
 
             monitored_results = monitor.monitor_open_trades()
 
-            # Only use valid prices returned by this monitoring cycle.
+            # Keep only valid prices from this monitoring cycle.
             prices = {}
 
             for result in monitored_results:
@@ -352,7 +307,7 @@ class TradeScheduler:
                 trade_finalizer=trade_finalizer,
             )
 
-            # Fetch pending PAPER exit orders from before this cycle.
+            # Existing pending PAPER exit orders.
             pending_orders = (
                 order_repo.fetch_pending_paper_reconciliation()
             )
@@ -376,7 +331,6 @@ class TradeScheduler:
 
             existing_fills = 0
 
-            # Reconcile previous pending orders using current LTP.
             for order in existing_orders:
                 trade_id = order.get("trade_id")
 
@@ -403,8 +357,8 @@ class TradeScheduler:
                         order["id"],
                     )
 
-            # Do not create another exit for a trade that already had
-            # a pending PAPER exit order at the start of this cycle.
+            # Avoid creating a duplicate exit for a trade that
+            # already had a pending exit order at cycle start.
             created_orders = 0
 
             for result in monitored_results:
@@ -459,8 +413,7 @@ class TradeScheduler:
                         trade_id,
                     )
 
-            # Fetch again to include newly created PAPER exit orders.
-            # Do not retry previous orders a second time in this cycle.
+            # Include newly created PAPER exit orders.
             pending_after_creation = (
                 order_repo.fetch_pending_paper_reconciliation()
             )
@@ -543,12 +496,102 @@ class TradeScheduler:
                             type(repository).__name__,
                         )
 
+    @staticmethod
+    def _run_order_reconciliation():
+        """
+        Reconcile LIVE broker orders only.
+
+        PAPER monitoring must never connect to Angel One.
+        """
+        if (
+            trading_config.PAPER_TRADE
+            or not trading_config.LIVE_TRADING_ENABLED
+        ):
+            return {
+                "status": "DISABLED",
+                "reason": "LIVE_TRADING_NOT_ENABLED",
+            }
+
+        angel_client = AngelOneClient()
+
+        order_repo = OrderRepository()
+        trade_repo = TradeRepository()
+        settings_repo = SettingsRepository()
+        trade_history_repo = TradeHistoryRepository()
+
+        try:
+            trade_finalizer = TradeFinalizer(
+                trade_repo=trade_repo,
+                trade_history_repo=trade_history_repo,
+            )
+
+            angel_client.login()
+
+            if not angel_client.is_connected():
+                raise RuntimeError(
+                    "Angel One connection failed for LIVE reconciliation."
+                )
+
+            status_provider = AngelOrderStatusProvider(angel_client)
+
+            reconciler = OrderReconciler(
+                order_repo=order_repo,
+                trade_repo=trade_repo,
+                status_provider=status_provider,
+                settings_repo=settings_repo,
+                trade_finalizer=trade_finalizer,
+            )
+
+            pending_orders = order_repo.fetch_pending_reconciliation()
+
+            reconciled = 0
+            errors = 0
+
+            for order in pending_orders:
+                try:
+                    reconciler.reconcile_order(order)
+                    reconciled += 1
+
+                except Exception:
+                    errors += 1
+                    logger.exception(
+                        "LIVE order reconciliation failed for order %s",
+                        order.get("id"),
+                    )
+
+            return {
+                "status": "COMPLETED" if errors == 0 else "PARTIAL",
+                "pending_orders": len(pending_orders),
+                "reconciled": reconciled,
+                "errors": errors,
+            }
+
+        finally:
             try:
                 angel_client.logout()
             except Exception:
-                logger.exception(
-                    "Angel One market-data logout failed"
-                )
+                logger.exception("Angel One logout failed")
+
+            try:
+                settings_repo.connection.close()
+            except Exception:
+                logger.exception("Settings repository cleanup failed")
+
+            for repository in (
+                order_repo,
+                trade_repo,
+                trade_history_repo,
+            ):
+                close = getattr(repository, "close", None)
+
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        logger.exception(
+                            "Repository cleanup failed: %s",
+                            type(repository).__name__,
+                        )
 
     @staticmethod
     def _run_daily_scan():
@@ -605,6 +648,64 @@ class TradeScheduler:
             if callable(close):
                 close()
 
+    @staticmethod
+    def _run_eod_reports(report_date):
+        """
+        Generate the completed-trade PDF from archived trade history.
+
+        This method does not archive or modify trades.
+        """
+        trade_history_repo = TradeHistoryRepository()
+
+        try:
+            date_string = report_date.isoformat()
+
+            trades = trade_history_repo.fetch_by_date_range(
+                date_string,
+                date_string,
+            )
+
+            if not trades:
+                logger.info(
+                    "No archived trades available for EOD report: %s",
+                    date_string,
+                )
+
+                return {
+                    "status": "NO_TRADES",
+                    "report_date": date_string,
+                    "trade_count": 0,
+                }
+
+            from reports.trade_report_generator import (
+                TradeReportGenerator,
+            )
+
+            report_path = TradeReportGenerator().generate(
+                trades=trades,
+                report_date=date_string,
+            )
+
+            if not report_path:
+                raise RuntimeError(
+                    "Trade history PDF generation returned no file."
+                )
+
+            logger.info(
+                "EOD trade history PDF generated: %s",
+                report_path,
+            )
+
+            return {
+                "status": "COMPLETED",
+                "report_date": date_string,
+                "trade_count": len(trades),
+                "report_path": report_path,
+            }
+
+        finally:
+            trade_history_repo.close()
+
     def _process(self, now):
         if not is_trading_day(now):
             return
@@ -658,7 +759,7 @@ class TradeScheduler:
                     ),
                 )
 
-        # Existing LIVE broker reconciliation schedule.
+        # LIVE broker reconciliation only.
         if (
             self.MARKET_START <= current_time <= self.MARKET_END
             and not trading_config.PAPER_TRADE
@@ -670,6 +771,18 @@ class TradeScheduler:
                 "order_reconciliation",
                 f"{today}:{reconciliation_slot}",
                 self._run_order_reconciliation,
+            )
+
+        # End-of-day completed trade history report.
+        if (
+            self.EOD_REPORT_START
+            <= current_time
+            <= self.EOD_REPORT_END
+        ):
+            self._launch(
+                "eod_reports",
+                today,
+                lambda: self._run_eod_reports(now.date()),
             )
 
     def _process_paper_monitoring(self, now):

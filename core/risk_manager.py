@@ -1,6 +1,11 @@
+
 import math
 
-from config.trading_config import SWING_CAPITAL, RISK_PERCENT
+from config.trading_config import (
+    SWING_CAPITAL,
+    RISK_PERCENT,
+    MAX_CAPITAL_UTILIZATION,
+)
 
 
 class RiskManager:
@@ -16,7 +21,8 @@ class RiskManager:
         entry_price,
         candidate_qty=None,
         stop_loss=None,
-    ):
+        exclude_trade_id=None,
+        ):
         settings = self.settings_repo.fetch()
 
         if not settings:
@@ -25,14 +31,27 @@ class RiskManager:
         try:
             entry = float(entry_price)
             capital_value = float(position_value)
-            available = float(settings.get("available_swing_capital") or 0)
-            max_swing = float(settings.get("max_swing_capital") or 0)
-            max_per_trade = float(settings.get("max_per_trade_capital") or 0)
-            max_open = int(settings.get("max_open_trades") or 0)
+            available = float(
+                settings.get("available_swing_capital") or 0
+            )
+            max_swing = float(
+                settings.get("max_swing_capital") or 0
+            )
+            max_per_trade = float(
+                settings.get("max_per_trade_capital") or 0
+            )
+            max_open = int(
+                settings.get("max_open_trades") or 0
+            )
+            utilization = float(MAX_CAPITAL_UTILIZATION)
 
             values = (
-                entry, capital_value, available,
-                max_swing, max_per_trade,
+                entry,
+                capital_value,
+                available,
+                max_swing,
+                max_per_trade,
+                utilization,
             )
 
             if not all(math.isfinite(value) for value in values):
@@ -40,6 +59,9 @@ class RiskManager:
 
             if entry <= 0 or capital_value <= 0:
                 return False, "Invalid entry or position value", 0
+
+            if not 0 < utilization <= 1:
+                return False, "Invalid capital utilization setting", 0
 
             if stop_loss is None:
                 return False, "Stop-loss is required for risk validation", 0
@@ -58,15 +80,24 @@ class RiskManager:
             if max_open <= 0:
                 return False, "Invalid maximum open trades setting", 0
 
-            if trade_repo.count_open_trades() >= max_open:
-                return False, "Maximum open trades reached", 0
+            # Exclude only the READY trade being replaced.
+            open_trades = trade_repo.count_open_trades(
+                exclude_trade_id=exclude_trade_id
+            )
+            used_capital = float(
+                trade_repo.sum_open_position_value(
+                    exclude_trade_id=exclude_trade_id
+                )
+            )
 
-            used_capital = float(trade_repo.sum_open_position_value())
+            if open_trades >= max_open:
+                return False, "Maximum open trades reached", 0
 
             if not math.isfinite(used_capital) or used_capital < 0:
                 return False, "Invalid utilized capital", 0
 
-            remaining_swing = max_swing - used_capital
+            utilization_limit = max_swing * utilization
+            remaining_swing = utilization_limit - used_capital
 
             if remaining_swing <= 0:
                 return False, "Maximum swing capital utilized", 0
@@ -109,8 +140,15 @@ class RiskManager:
                 risk_qty,
             )
 
-            if allowed_qty <= 0:
-                return False, "Risk or capital limit prevents one share", 0
+            # Planned quantities must support four-way exits.
+            allowed_qty = (allowed_qty // 4) * 4
+
+            if allowed_qty < 4:
+                return (
+                    False,
+                    "Insufficient quantity after risk and capital limits",
+                    0,
+                )
 
             actual_risk = risk_per_share * allowed_qty
 

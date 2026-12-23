@@ -20,9 +20,10 @@ class TradeRepository:
     MONITOR_STATUSES = ("OPEN", "PARTIAL")
 
     CAPITAL_STATUSES = (
-        "ENTRY_IN_PROGRESS",
-        "OPEN",
-        "PARTIAL",
+    "READY",
+    "ENTRY_IN_PROGRESS",
+    "OPEN",
+    "PARTIAL",
     )
 
     def __init__(self, db_path=None):
@@ -96,7 +97,7 @@ class TradeRepository:
     def save_trade(self, trade):
         symbol = str(trade["symbol"]).strip().upper()
 
-        if self.has_open_trade(symbol, include_ready=False):
+        if self.has_open_trade(symbol, include_ready=True):
             self.logger.warning("Active trade already exists for %s", symbol)
             return None
 
@@ -821,33 +822,46 @@ class TradeRepository:
             conn.commit()
             return cursor.rowcount == 1
 
-    def count_open_trades(self):
-        placeholders = ",".join("?" for _ in self.CAPITAL_STATUSES)
+    def count_open_trades(self, exclude_trade_id=None):
+        placeholders = ",".join(
+            "?" for _ in self.CAPITAL_STATUSES
+        )
+
+        query = f"""
+            SELECT COUNT(*) AS total
+            FROM {self.TABLE}
+            WHERE status IN ({placeholders})
+        """
+        params = list(self.CAPITAL_STATUSES)
+
+        if exclude_trade_id is not None:
+            query += " AND id != ?"
+            params.append(exclude_trade_id)
 
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                f"""
-                SELECT COUNT(*) AS total
-                FROM {self.TABLE}
-                WHERE status IN ({placeholders})
-                """,
-                self.CAPITAL_STATUSES,
-            ).fetchone()
+            row = conn.execute(query, params).fetchone()
 
         return row["total"]
 
-    def sum_open_position_value(self):
-        placeholders = ",".join("?" for _ in self.CAPITAL_STATUSES)
+
+    def sum_open_position_value(self, exclude_trade_id=None):
+        placeholders = ",".join(
+            "?" for _ in self.CAPITAL_STATUSES
+        )
+
+        query = f"""
+            SELECT COALESCE(SUM(position_value), 0) AS total
+            FROM {self.TABLE}
+            WHERE status IN ({placeholders})
+        """
+        params = list(self.CAPITAL_STATUSES)
+
+        if exclude_trade_id is not None:
+            query += " AND id != ?"
+            params.append(exclude_trade_id)
 
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                f"""
-                SELECT COALESCE(SUM(position_value), 0) AS total
-                FROM {self.TABLE}
-                WHERE status IN ({placeholders})
-                """,
-                self.CAPITAL_STATUSES,
-            ).fetchone()
+            row = conn.execute(query, params).fetchone()
 
         return float(row["total"] or 0)
 

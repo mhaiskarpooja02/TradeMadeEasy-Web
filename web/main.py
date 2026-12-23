@@ -8,11 +8,15 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from web.scheduler_control import scheduler_controller
+from web.scan_control import scan_controller
 import json
+from utils.logger import get_logger
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DB_DIR = BASE_DIR / "dbdata"
 TEMPLATE_DIR = BASE_DIR / "web" / "templates"
+
+logger = get_logger(__name__)
 
 app = FastAPI(
     title="TradeMadeEasy Web",
@@ -496,3 +500,36 @@ async def scheduler_start():
 @app.post("/api/scheduler/stop")
 async def scheduler_stop():
     return scheduler_controller.stop()
+
+
+# ---------------------------------------------------------
+# MANUAL DAILY SCAN
+# ---------------------------------------------------------
+
+@app.post("/api/scan/start")
+async def start_initial_scan():
+    logger.info("INITIAL SCAN API | Request received.")
+
+    try:
+        logger.info("INITIAL SCAN API | Calling scan_controller.start().")
+
+        result = scan_controller.start()
+
+        logger.info(
+            "INITIAL SCAN API | Controller returned. Status=%s, Message=%s",
+            result.get("status"),
+            result.get("message"),
+        )
+
+        return result
+
+    except Exception:
+        logger.exception(
+            "INITIAL SCAN API | Failed while starting initial scan."
+        )
+        raise
+
+
+@app.get("/api/scan/status")
+async def initial_scan_status():
+    return scan_controller.status()

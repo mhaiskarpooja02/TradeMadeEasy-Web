@@ -27,6 +27,11 @@ class SwingPlanRepository:
         self._validate_table()
         self._ensure_atr_column()
 
+        logger.info(
+            "SWING PLAN REPOSITORY | Initialized | DB=%s",
+            self.db_path,
+        )
+
     def _validate_table(self):
         required_tables = (
             self.TABLE,
@@ -49,28 +54,35 @@ class SwingPlanRepository:
                     f"Required table '{table}' not found."
                 )
 
+        logger.info(
+            "SWING PLAN REPOSITORY | Required tables validated"
+        )
+
     def _ensure_atr_column(self):
-        """Add ATR without rebuilding the table or changing existing rows."""
         columns = {
             row[1]
             for row in self.connection.execute(
                 f"PRAGMA table_info({self.TABLE})"
             ).fetchall()
         }
+
         if "atr" not in columns:
             with self.connection:
                 self.connection.execute(
                     f"ALTER TABLE {self.TABLE} ADD COLUMN atr REAL"
                 )
 
-    def save_plan(self, plan):
-        """
-        Save a new plan or refresh an existing PLANNED/HOLD plan.
+            logger.info(
+                "SWING PLAN REPOSITORY | ATR column added"
+            )
 
-        APPROVED and TRIGGERED plans are protected from scanner refreshes.
-        Supports both BUY and SELL plans.
-        """
+    def save_plan(self, plan):
         symbol = str(plan.get("symbol", "")).strip().upper()
+
+        logger.info(
+            "SWING PLAN REPOSITORY | Save requested | Symbol=%s",
+            symbol,
+        )
 
         if not symbol:
             raise ValueError("Plan symbol cannot be empty.")
@@ -136,7 +148,7 @@ class SwingPlanRepository:
                     SELECT id, status
                     FROM swing_trade_plans
                     WHERE symbol = ?
-                      AND status IN ('PLANNED', 'HOLD', 'APPROVED')
+                    AND status IN ('PLANNED', 'HOLD', 'APPROVED', 'TRIGGERED')
                     ORDER BY id DESC
                     LIMIT 1
                     """,
@@ -145,6 +157,13 @@ class SwingPlanRepository:
 
                 if existing:
                     if existing["status"] not in self.REFRESHABLE_STATUSES:
+                        logger.info(
+                            "SWING PLAN REPOSITORY | Existing plan protected | "
+                            "Symbol=%s | Plan ID=%s | Status=%s",
+                            symbol,
+                            existing["id"],
+                            existing["status"],
+                        )
                         return existing["id"]
 
                     assignments = ", ".join(
@@ -159,6 +178,13 @@ class SwingPlanRepository:
                         """,
                         tuple(values[field] for field in fields)
                         + (existing["id"],),
+                    )
+
+                    logger.info(
+                        "SWING PLAN REPOSITORY | Existing plan refreshed | "
+                        "Symbol=%s | Plan ID=%s",
+                        symbol,
+                        existing["id"],
                     )
 
                     return existing["id"]
@@ -200,17 +226,25 @@ class SwingPlanRepository:
                     ),
                 )
 
-                return cursor.lastrowid
+                plan_id = cursor.lastrowid
+
+                logger.info(
+                    "SWING PLAN REPOSITORY | New plan inserted | "
+                    "Symbol=%s | Plan ID=%s | Status=PLANNED",
+                    symbol,
+                    plan_id,
+                )
+
+                return plan_id
 
         except sqlite3.Error:
             logger.exception(
-                "Failed to save swing plan for %s",
+                "SWING PLAN REPOSITORY | Save failed | Symbol=%s",
                 symbol,
             )
             raise
 
     def fetch_active_plans(self):
-        """Fetch only plans eligible for decision refresh."""
         rows = self.connection.execute(
             """
             SELECT
@@ -224,6 +258,11 @@ class SwingPlanRepository:
             """,
             self.REFRESHABLE_STATUSES,
         ).fetchall()
+
+        logger.info(
+            "SWING PLAN REPOSITORY | Active plans fetched | Count=%s",
+            len(rows),
+        )
 
         return [dict(row) for row in rows]
 
@@ -258,10 +297,6 @@ class SwingPlanRepository:
         return row["id"] if row else None
 
     def mark_decision(self, plan_id, status):
-        """
-        Change decisions only for PLANNED/HOLD plans.
-        APPROVED and TRIGGERED plans remain protected.
-        """
         allowed = {
             "PLANNED",
             "HOLD",
@@ -285,6 +320,14 @@ class SwingPlanRepository:
                 (status, plan_id),
             )
 
+        logger.info(
+            "SWING PLAN REPOSITORY | Decision updated | "
+            "Plan ID=%s | Status=%s | Updated=%s",
+            plan_id,
+            status,
+            cursor.rowcount > 0,
+        )
+
         return cursor.rowcount > 0
 
     def mark_triggered(self, plan_id):
@@ -300,10 +343,16 @@ class SwingPlanRepository:
                 (plan_id,),
             )
 
+        logger.info(
+            "SWING PLAN REPOSITORY | Trigger update | "
+            "Plan ID=%s | Updated=%s",
+            plan_id,
+            cursor.rowcount > 0,
+        )
+
         return cursor.rowcount > 0
 
     def expire_old_plans(self, today):
-        """Expire only eligible, non-triggered plans."""
         with self.connection:
             cursor = self.connection.execute(
                 f"""
@@ -315,6 +364,11 @@ class SwingPlanRepository:
                 """,
                 (today,),
             )
+
+        logger.info(
+            "SWING PLAN REPOSITORY | Expired plans | Count=%s",
+            cursor.rowcount,
+        )
 
         return cursor.rowcount
 
@@ -371,10 +425,16 @@ class SwingPlanRepository:
                 [updates[column] for column in columns] + [plan_id],
             )
 
+        logger.info(
+            "SWING PLAN REPOSITORY | Plan updated | "
+            "Plan ID=%s | Updated=%s",
+            plan_id,
+            cursor.rowcount > 0,
+        )
+
         return cursor.rowcount > 0
 
     def cleanup_old_terminal_plans(self, cutoff):
-        """Remove old REJECTED/EXPIRED plans only."""
         terminal_statuses = ("REJECTED", "EXPIRED")
 
         with self.connection:
@@ -386,6 +446,11 @@ class SwingPlanRepository:
                 """,
                 (*terminal_statuses, cutoff),
             )
+
+        logger.info(
+            "SWING PLAN REPOSITORY | Terminal plans cleaned | Count=%s",
+            cursor.rowcount,
+        )
 
         return cursor.rowcount
 
