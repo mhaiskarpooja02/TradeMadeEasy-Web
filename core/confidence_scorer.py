@@ -1,7 +1,8 @@
 
-import logging
+from utils.logger import get_logger
 
-logger = logging.getLogger(__name__)
+
+logger = get_logger(__name__)
 
 
 class ConfidenceScorer:
@@ -38,12 +39,6 @@ class ConfidenceScorer:
         volume: bool,
         risk_reward: bool,
     ) -> int:
-        """
-        Calculate normalized confidence from 0 to 10.
-
-        Each input represents whether its corresponding
-        trading condition has been satisfied.
-        """
 
         conditions = {
             "htf_trend": htf_trend,
@@ -53,13 +48,17 @@ class ConfidenceScorer:
             "risk_reward": risk_reward,
         }
 
+        logger.info(
+            "CONFIDENCE SCORER | Started | Conditions=%s",
+            conditions,
+        )
+
         raw_score = sum(
             self.WEIGHTS[name]
             for name, passed in conditions.items()
             if passed
         )
 
-        # Integer rounding without floating-point ambiguity.
         confidence = (
             raw_score * self.MAX_CONFIDENCE
             + self.MAX_RAW_SCORE // 2
@@ -70,11 +69,15 @@ class ConfidenceScorer:
             max(0, confidence),
         )
 
-        logger.debug(
-            "Confidence calculated: raw=%s/%s, normalized=%s/10",
+        logger.info(
+            "CONFIDENCE SCORER | Completed | "
+            "Raw score=%s/%s | Confidence=%s/%s | "
+            "Weights=%s",
             raw_score,
             self.MAX_RAW_SCORE,
             confidence,
+            self.MAX_CONFIDENCE,
+            self.WEIGHTS,
         )
 
         return confidence

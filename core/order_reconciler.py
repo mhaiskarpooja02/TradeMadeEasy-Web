@@ -29,13 +29,17 @@ class OrderReconciler:
         trade_repo,
         status_provider,
         settings_repo=None,
-        trade_history_repo=None,
+        *,
+        trade_finalizer,
     ):
+        if trade_finalizer is None:
+            raise ValueError("TradeFinalizer is required.")
+
         self.order_repo = order_repo
         self.trade_repo = trade_repo
         self.status_provider = status_provider
         self.settings_repo = settings_repo
-        self.trade_history_repo = trade_history_repo
+        self.trade_finalizer = trade_finalizer
 
     def reconcile_pending(self, limit=100):
         orders = self.order_repo.fetch_pending_reconciliation(limit)
@@ -71,28 +75,38 @@ class OrderReconciler:
 
         return results
 
-    def _archive_if_fully_closed(self, trade_id):
-        if self.trade_history_repo is None:
-            return False
 
+    def _archive_if_fully_closed(self, trade_id):
         trade = self.trade_repo.fetch_by_id(trade_id)
 
         if not trade:
-            raise RuntimeError(
-                f"Could not retrieve trade {trade_id} after exit fill."
+            raise ValueError(f"Trade {trade_id} not found.")
+
+        status = str(trade.get("status") or "").upper()
+        remaining_qty_value = trade.get("remaining_qty")
+
+        if remaining_qty_value is None:
+            raise ValueError(
+                f"Trade {trade_id} has no remaining quantity."
             )
 
-        status = str(trade.get("status") or "").strip().upper()
-        remaining_qty = int(trade.get("remaining_qty", -1))
+        remaining_qty = int(remaining_qty_value)
 
         if status != "EXITED" or remaining_qty != 0:
             return False
 
-        self.trade_history_repo.archive_trade(trade)
+        result = self.trade_finalizer.finalize(trade_id)
+
+        if not result or not result.get("success"):
+            raise RuntimeError(
+                f"Trade {trade_id} could not be finalized: "
+                f"{(result or {}).get('message', 'Unknown error')}"
+            )
 
         logger.info(
-            "Trade %s archived after confirmed full exit.",
+            "Trade finalization completed: trade=%s history=%s",
             trade_id,
+            result.get("history_id"),
         )
 
         return True
@@ -198,6 +212,21 @@ class OrderReconciler:
                 )
 
         elif leg_type in ("EXIT", "PARTIAL_EXIT") and filled_qty > 0:
+            fetch_exit_reason = getattr(
+                self.order_repo,
+                "fetch_exit_reason",
+                None,
+            )
+
+            exit_reason = (
+                fetch_exit_reason(
+                    trade_id,
+                    order.get("broker_order_id"),
+                )
+                if callable(fetch_exit_reason)
+                else None
+            )
+
             updated = self.trade_repo.apply_exit_order_fill(
                 order_id=order_id,
                 trade_id=trade_id,
@@ -205,6 +234,7 @@ class OrderReconciler:
                 cumulative_avg_price=avg_price,
                 leg_type=leg_type,
                 order_complete=(status == "FILLED"),
+                exit_reason=exit_reason,
             )
 
             if not updated:
@@ -221,13 +251,14 @@ class OrderReconciler:
                 avg_price,
             )
 
-        # 3. Archive only after confirmed full exit.
-        # This happens before the order checkpoint so a failed archive
-        # can be retried during the next reconciliation cycle.
+        # 3. Finalize only after a confirmed full exit.
+        # If finalization fails, the order checkpoint is not advanced.
+        # The next reconciliation can safely retry because trade and
+        # capital repositories use cumulative-fill ledgers.
         if leg_type in ("EXIT", "PARTIAL_EXIT") and filled_qty > 0:
             self._archive_if_fully_closed(trade_id)
 
-        # 4. Update the order checkpoint after accounting and archival.
+        # 4. Update the order checkpoint after accounting/finalization.
         changed = self.order_repo.update_order_status(
             order_id=order_id,
             status=status,

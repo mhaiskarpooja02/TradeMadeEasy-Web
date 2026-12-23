@@ -187,6 +187,30 @@ class OrderRepository:
 
             return [dict(row) for row in rows]
 
+
+    def fetch_pending_reconciliation(self, limit=100):
+        """Fetch pending LIVE Angel One orders only."""
+        with closing(self._connect(self.db_path)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM {self.ORDER_TABLE}
+                WHERE status IN (
+                    'SUBMISSION_UNKNOWN',
+                    'PENDING',
+                    'OPEN',
+                    'PARTIALLY_FILLED'
+                )
+                AND broker = 'ANGEL_ONE'
+                AND order_mode = 'LIVE'
+                ORDER BY id
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+
+            return [dict(row) for row in rows]
+
+
     def update_order_status(
         self,
         order_id,
@@ -299,6 +323,32 @@ class OrderRepository:
             ).fetchall()
 
             return [dict(row) for row in rows]
+
+
+    def fetch_exit_reason(self, trade_id, broker_order_id):
+        """Retrieve the exit reason recorded for a broker order."""
+        audits = self.fetch_audit_by_trade(trade_id)
+        broker_order_id = str(broker_order_id)
+
+        for audit in reversed(audits):
+            if str(audit.get("resolved_id") or "") != broker_order_id:
+                continue
+
+            payload = audit.get("request_payload")
+
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except (TypeError, ValueError):
+                    continue
+
+            if isinstance(payload, dict):
+                reason = payload.get("reason")
+                if reason:
+                    return str(reason)
+
+        return None
+
 
     def close(self):
         pass

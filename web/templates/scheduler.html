@@ -1,11 +1,10 @@
-
 {% extends "base.html" %}
 {% block content %}
 
 <section class="kpis">
     <div class="panel">
         <small>Scheduler Status</small>
-        <h2>{{ scheduler.state }}</h2>
+        <h2 data-scheduler-status>{{ scheduler.state }}</h2>
     </div>
     <div class="panel">
         <small>Trading Execution</small>
@@ -18,19 +17,100 @@
 </section>
 
 <section class="panel">
-    <h2>Scheduler Controls</h2>
+    <h2>Initial Daily Scan</h2>
     <p class="note">
-        Starts the existing scheduler. Automatic trade triggering
-        and broker reconciliation are blocked during migration.
+        Run the existing DailyScanner manually. This operation only
+        discovers qualifying opportunities and saves watchlist and
+        swing-plan records. It does not place orders.
     </p>
 
-    <form method="post" action="/api/scheduler/start">
-        <button type="submit">Start Scheduler</button>
-    </form>
+    <div class="kpis">
+        <div>
+            <small>Scan Status</small>
+            <h2 id="scan-status">IDLE</h2>
+        </div>
+        <div>
+            <small>Processed</small>
+            <h2 id="scan-processed">0 / 0</h2>
+        </div>
+        <div>
+            <small>Qualified</small>
+            <h2 id="scan-qualified">0</h2>
+        </div>
+        <div>
+            <small>Failed</small>
+            <h2 id="scan-failed">0</h2>
+        </div>
+    </div>
 
-    <form method="post" action="/api/scheduler/stop">
-        <button type="submit">Stop Scheduler</button>
-    </form>
+    <div class="tablewrap">
+        <table>
+            <tbody>
+                <tr>
+                    <th>Eligible Symbols</th>
+                    <td id="scan-eligible">0</td>
+                    <th>Skipped</th>
+                    <td id="scan-skipped">0</td>
+                </tr>
+                <tr>
+                    <th>Watchlist Exclusions</th>
+                    <td id="scan-watchlist-excluded">0</td>
+                    <th>Active Trade Exclusions</th>
+                    <td id="scan-trade-excluded">0</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <p id="scan-message" class="note">
+        No scan has been started.
+    </p>
+
+    <button type="button" id="start-scan-button"
+            onclick="startInitialScan()">
+        Run Initial Scan
+    </button>
+
+    <div class="tablewrap" style="margin-top:20px">
+        <table>
+            <thead>
+                <tr>
+                    <th>Symbol</th>
+                    <th>Confidence</th>
+                    <th>Entry</th>
+                    <th>Stop Loss</th>
+                    <th>Target</th>
+                    <th>Risk / Reward</th>
+                </tr>
+            </thead>
+            <tbody id="scan-results">
+                <tr>
+                    <td colspan="6" class="empty">
+                        No scan results available.
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="panel">
+    <h2>Scheduler Controls</h2>
+    <p class="note">
+        Starts the existing scheduler. Trading execution,
+        automatic entry triggering and broker reconciliation
+        remain disabled during this migration stage.
+    </p>
+
+    <button type="button" onclick="schedulerAction('start')">
+        Start Scheduler
+    </button>
+
+    <button type="button" onclick="schedulerAction('stop')">
+        Stop Scheduler
+    </button>
+
+    <p id="scheduler-message" class="note"></p>
 
     {% if scheduler.error %}
     <p class="note">Error: {{ scheduler.error }}</p>
@@ -42,14 +122,17 @@
     <div class="tablewrap">
         <table>
             <thead>
-                <tr><th>Operation</th><th>Scheduled Window</th></tr>
+                <tr>
+                    <th>Operation</th>
+                    <th>Scheduled Window</th>
+                </tr>
             </thead>
             <tbody>
                 <tr><td>Daily cleanup and stock scan</td><td>07:00–08:51</td></tr>
                 <tr><td>Decision runner</td><td>09:15–10:07</td></tr>
                 <tr><td>Morning confirmation</td><td>09:17–10:15</td></tr>
-                <tr><td>LTP trigger and monitoring</td><td>09:16–15:25 · Every 5 minutes</td></tr>
-                <tr><td>Broker reconciliation</td><td>09:16–15:30 · Every 5 minutes</td></tr>
+                <tr><td>LTP trigger and monitoring</td><td>09:16–15:25</td></tr>
+                <tr><td>Broker reconciliation</td><td>09:16–15:30</td></tr>
                 <tr><td>End-of-day processing</td><td>15:31–18:55</td></tr>
             </tbody>
         </table>
@@ -66,15 +149,154 @@
 </section>
 
 <script>
-async function refreshSchedulerStatus() {
-    const response = await fetch("/api/scheduler/status");
-    if (response.ok) {
+let scanPolling = false;
+
+async function schedulerAction(action) {
+    const message = document.getElementById("scheduler-message");
+
+    try {
+        const response = await fetch(`/api/scheduler/${action}`, {
+            method: "POST"
+        });
+
         const data = await response.json();
-        document.querySelector("[data-scheduler-status]")?.replaceChildren(
-            document.createTextNode(data.state)
-        );
+
+        message.textContent =
+            data.message || `Scheduler state: ${data.state}`;
+
+        await refreshSchedulerStatus();
+    } catch (error) {
+        message.textContent = error.message;
     }
 }
+
+async function startInitialScan() {
+    const button = document.getElementById("start-scan-button");
+    const message = document.getElementById("scan-message");
+
+    button.disabled = true;
+    message.textContent = "Starting initial scan...";
+
+    try {
+        const response = await fetch("/api/scan/start", {
+            method: "POST"
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.detail || "Unable to start scan");
+        }
+
+        message.textContent = data.message || "Scan started.";
+        await refreshScanStatus();
+    } catch (error) {
+        message.textContent = error.message;
+        button.disabled = false;
+    }
+}
+
+async function refreshScanStatus() {
+    try {
+        const response = await fetch("/api/scan/status");
+
+        if (!response.ok) return;
+
+        const data = await response.json();
+
+        document.getElementById("scan-status").textContent =
+            data.status || "IDLE";
+
+        document.getElementById("scan-processed").textContent =
+            `${data.processed || 0} / ${data.total || 0}`;
+
+        document.getElementById("scan-qualified").textContent =
+            data.scanned || 0;
+
+        document.getElementById("scan-failed").textContent =
+            data.failed || 0;
+
+        document.getElementById("scan-eligible").textContent =
+            data.eligible_symbols || 0;
+
+        document.getElementById("scan-skipped").textContent =
+            data.skipped || 0;
+
+        document.getElementById("scan-watchlist-excluded").textContent =
+            data.excluded_watchlist || 0;
+
+        document.getElementById("scan-trade-excluded").textContent =
+            data.excluded_active_trade || 0;
+
+        document.getElementById("scan-message").textContent =
+            data.message || "";
+
+        const running = data.status === "RUNNING";
+
+        document.getElementById("start-scan-button").disabled = running;
+
+        if (Array.isArray(data.results)) {
+            renderScanResults(data.results);
+        }
+    } catch (error) {
+        console.error("Scan status refresh failed:", error);
+    }
+}
+
+
+function renderScanResults(results) {
+    const tbody = document.getElementById("scan-results");
+    tbody.replaceChildren();
+
+    if (!results.length) {
+        const row = tbody.insertRow();
+        const cell = row.insertCell();
+        cell.colSpan = 6;
+        cell.className = "empty";
+        cell.textContent = "No qualifying opportunities found.";
+        return;
+    }
+
+    results.forEach(item => {
+        const row = tbody.insertRow();
+
+        const values = [
+            item.symbol,
+            item.confidence ?? item.score,
+            item.entry,
+            item.sl,
+            item.target1,
+            item.rr
+        ];
+
+        values.forEach(value => {
+            const cell = row.insertCell();
+            cell.textContent = value ?? "—";
+        });
+    });
+}
+
+
+async function refreshSchedulerStatus() {
+    try {
+        const response = await fetch("/api/scheduler/status");
+
+        if (!response.ok) return;
+
+        const data = await response.json();
+
+        document.querySelector("[data-scheduler-status]")
+            .textContent = data.state || "UNKNOWN";
+    } catch (error) {
+        console.error("Scheduler status refresh failed:", error);
+    }
+}
+
+setInterval(refreshScanStatus, 3000);
+setInterval(refreshSchedulerStatus, 5000);
+
+refreshScanStatus();
+refreshSchedulerStatus();
 </script>
 
 {% endblock %}

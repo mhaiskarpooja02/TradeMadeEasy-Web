@@ -15,6 +15,7 @@ class TradeHistoryRepository:
         self.db_path = str(db_path or TRADE_HISTORY_DB)
         self.logger = get_logger(__name__)
         self._validate_table()
+        self._ensure_columns()
         self._ensure_idempotency()
 
     def _connect(self):
@@ -30,32 +31,85 @@ class TradeHistoryRepository:
                 SELECT name FROM sqlite_master
                 WHERE type = 'table' AND name = ?
                 """,
-                (self.TABLE,)
+                (self.TABLE,),
             ).fetchone()
 
             if row is None:
                 raise RuntimeError(
-                    f"Required table '{self.TABLE}' not found in {self.db_path}"
+                    f"Required table '{self.TABLE}' "
+                    f"not found in {self.db_path}"
                 )
+
+    def _ensure_columns(self):
+        migrations = {
+            "source_trade_id": "INTEGER",
+            "exit_proceeds": "REAL NOT NULL DEFAULT 0",
+            "realized_pnl": "REAL NOT NULL DEFAULT 0",
+        }
+
+        with closing(self._connect()) as connection:
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    f"PRAGMA table_info({self.TABLE})"
+                ).fetchall()
+            }
+
+            for column, data_type in migrations.items():
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE {self.TABLE} "
+                        f"ADD COLUMN {column} {data_type}"
+                    )
+
+            connection.commit()
+
+    def _ensure_idempotency(self):
+        with closing(self._connect()) as connection:
+            connection.execute(
+                f"""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_trade_history_source_trade
+                ON {self.TABLE}(source_trade_id)
+                """
+            )
+            connection.commit()
 
     def archive_trade(self, trade):
         source_trade_id = trade.get("id")
 
         if source_trade_id is None:
-            raise ValueError("Source trade ID is required for archival.")
+            raise ValueError(
+                "Source trade ID is required for archival."
+            )
 
         columns = (
-            "symbol", "entry", "sl", "target", "qty", "initial_qty",
-            "exit_price", "exit_reason", "position_value", "risk_amount",
-            "confidence", "status", "entry_day", "created_on", "closed_on",
+            "symbol",
+            "entry",
+            "sl",
+            "target",
+            "qty",
+            "initial_qty",
+            "exit_price",
+            "exit_reason",
+            "position_value",
+            "risk_amount",
+            "confidence",
+            "status",
+            "entry_day",
+            "created_on",
+            "closed_on",
             "source_trade_id",
+            "exit_proceeds",
+            "realized_pnl",
         )
 
-        values = [trade.get(column) for column in columns[:-1]]
-        values.append(source_trade_id)
-
-        placeholders = ", ".join("?" for _ in columns)
-        column_names = ", ".join(columns)
+        values = [
+            trade.get(column)
+            for column in columns
+            if column != "source_trade_id"
+        ]
+        values.insert(15, source_trade_id)
 
         with closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -74,22 +128,22 @@ class TradeHistoryRepository:
 
             cursor = connection.execute(
                 f"""
-                INSERT INTO {self.TABLE} ({column_names})
-                VALUES ({placeholders})
+                INSERT INTO {self.TABLE} ({", ".join(columns)})
+                VALUES ({", ".join("?" for _ in columns)})
                 """,
                 values,
             )
 
             connection.commit()
             return cursor.lastrowid
-        
+
     save_history = archive_trade
 
     def fetch_by_id(self, trade_id):
         with closing(self._connect()) as connection:
             row = connection.execute(
                 f"SELECT * FROM {self.TABLE} WHERE id = ?",
-                (trade_id,)
+                (trade_id,),
             ).fetchone()
             return dict(row) if row else None
 
@@ -101,7 +155,7 @@ class TradeHistoryRepository:
                 WHERE symbol = ?
                 ORDER BY id DESC
                 """,
-                (symbol,)
+                (symbol,),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -112,7 +166,7 @@ class TradeHistoryRepository:
                 SELECT * FROM {self.TABLE}
                 ORDER BY id DESC LIMIT ?
                 """,
-                (max(1, int(limit)),)
+                (max(1, int(limit)),),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -121,10 +175,11 @@ class TradeHistoryRepository:
             rows = connection.execute(
                 f"""
                 SELECT * FROM {self.TABLE}
-                WHERE date(closed_on) BETWEEN date(?) AND date(?)
+                WHERE date(closed_on)
+                    BETWEEN date(?) AND date(?)
                 ORDER BY id DESC
                 """,
-                (start_date, end_date)
+                (start_date, end_date),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -140,29 +195,6 @@ class TradeHistoryRepository:
 
     def __enter__(self):
         return self
-    def _ensure_idempotency(self):
-        with closing(self._connect()) as connection:
-            columns = {
-                row["name"]
-                for row in connection.execute(
-                    f"PRAGMA table_info({self.TABLE})"
-                ).fetchall()
-            }
-
-            if "source_trade_id" not in columns:
-                connection.execute(
-                    f"ALTER TABLE {self.TABLE} "
-                    "ADD COLUMN source_trade_id INTEGER"
-                )
-
-            connection.execute(
-                f"""
-                CREATE UNIQUE INDEX IF NOT EXISTS
-                idx_trade_history_source_trade
-                ON {self.TABLE}(source_trade_id)
-                """
-            )
-            connection.commit()
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()

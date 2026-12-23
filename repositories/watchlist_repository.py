@@ -23,6 +23,11 @@ class WatchlistRepository:
 
         self._validate_table()
 
+        logger.info(
+            "WATCHLIST REPOSITORY | Initialized | DB=%s",
+            self.db_path,
+        )
+
     def _validate_table(self):
         row = self.connection.execute(
             """
@@ -38,9 +43,22 @@ class WatchlistRepository:
                 f"Table '{self.TABLE}' not found."
             )
 
+        logger.info(
+            "WATCHLIST REPOSITORY | Table validated | Table=%s",
+            self.TABLE,
+        )
+
     def upsert(self, symbol, strategy, bias, score):
-        """Insert or refresh a watchlist entry without resetting TRIGGERED."""
-        symbol = str(symbol).strip()
+        symbol = str(symbol).strip().upper()
+
+        logger.info(
+            "WATCHLIST REPOSITORY | Upsert requested | "
+            "Symbol=%s | Strategy=%s | Bias=%s | Score=%s",
+            symbol,
+            strategy,
+            bias,
+            score,
+        )
 
         if not symbol:
             raise ValueError("Symbol cannot be empty.")
@@ -68,14 +86,28 @@ class WatchlistRepository:
                     (symbol, strategy, bias, score),
                 )
 
+            logger.info(
+                "WATCHLIST REPOSITORY | Upsert successful | "
+                "Symbol=%s | Score=%s",
+                symbol,
+                score,
+            )
+
             return True
 
         except sqlite3.Error:
-            logger.exception("Watchlist upsert failed for %s", symbol)
+            logger.exception(
+                "WATCHLIST REPOSITORY | Upsert failed | Symbol=%s",
+                symbol,
+            )
             raise
 
     def upsert_watchlist(self, row):
-        """Accept a scanner result dictionary."""
+        logger.info(
+            "WATCHLIST REPOSITORY | Dictionary upsert | Symbol=%s",
+            row.get("symbol"),
+        )
+
         return self.upsert(
             symbol=row["symbol"],
             strategy=row.get("strategy"),
@@ -84,6 +116,10 @@ class WatchlistRepository:
         )
 
     def fetch_all(self):
+        logger.info(
+            "WATCHLIST REPOSITORY | Fetch all requested"
+        )
+
         rows = self.connection.execute(
             """
             SELECT *
@@ -92,13 +128,25 @@ class WatchlistRepository:
             """
         ).fetchall()
 
+        logger.info(
+            "WATCHLIST REPOSITORY | Fetch all completed | Count=%s",
+            len(rows),
+        )
+
         return [dict(row) for row in rows]
 
     def get_symbol_map(self):
-        return {
+        result = {
             row["symbol"]: row
             for row in self.fetch_all()
         }
+
+        logger.info(
+            "WATCHLIST REPOSITORY | Symbol map created | Count=%s",
+            len(result),
+        )
+
+        return result
 
     def get_all_symbols(self):
         rows = self.connection.execute(
@@ -109,6 +157,11 @@ class WatchlistRepository:
             ORDER BY score DESC
             """
         ).fetchall()
+
+        logger.info(
+            "WATCHLIST REPOSITORY | WATCH symbols fetched | Count=%s",
+            len(rows),
+        )
 
         return [row["symbol"] for row in rows]
 
@@ -123,10 +176,16 @@ class WatchlistRepository:
                 (symbol,),
             )
 
+        logger.info(
+            "WATCHLIST REPOSITORY | Mark triggered | "
+            "Symbol=%s | Updated=%s",
+            symbol,
+            cursor.rowcount > 0,
+        )
+
         return cursor.rowcount > 0
 
     def delete_untriggered_older_than(self, cutoff):
-        """Delete only old entries that have not been triggered."""
         with self.connection:
             cursor = self.connection.execute(
                 """
@@ -137,10 +196,15 @@ class WatchlistRepository:
                 (cutoff,),
             )
 
+        logger.info(
+            "WATCHLIST REPOSITORY | Old untriggered entries deleted | "
+            "Count=%s",
+            cursor.rowcount,
+        )
+
         return cursor.rowcount
 
     def reset_all(self):
-        """Reset watchlist statuses; does not delete records."""
         with self.connection:
             cursor = self.connection.execute(
                 """
@@ -148,6 +212,11 @@ class WatchlistRepository:
                 SET status = 'WATCH'
                 """
             )
+
+        logger.info(
+            "WATCHLIST REPOSITORY | Reset all statuses | Count=%s",
+            cursor.rowcount,
+        )
 
         return cursor.rowcount
 

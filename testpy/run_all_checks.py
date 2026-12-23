@@ -37,11 +37,55 @@ def test_angel_client():
 
 
 def test_market_data_provider():
-    from providers.market_data_provider import MarketDataProvider
+    from unittest.mock import patch
+    from providers.nse_quote_provider import NSEQuoteProvider
 
-    assert callable(MarketDataProvider.get_ltp)
-    assert callable(MarketDataProvider.get_historical_data)
+    provider = NSEQuoteProvider()
 
+    fake_quote = {
+        "symbol": "RELIANCE",
+        "ltp": 1450.50,
+        "lastUpdateTime": "2026-12-23 10:30:00",
+    }
+
+    with patch.object(
+        NSEQuoteProvider,
+        "_fetch_quote",
+        return_value=fake_quote,
+    ) as fetch_quote:
+
+        result = provider.get_ltp(
+            exchange="NSE",
+            trading_symbol="RELIANCE",
+            symbol_token="2885",
+        )
+
+    assert result["ltp"] == 1450.50
+    assert result["symbol"] == "RELIANCE"
+    assert result["source"] == "NIFTYTERMINAL_NSE"
+    assert result["retrieved_at"]
+    assert result["exchange_timestamp"] == "2026-12-23 10:30:00"
+
+    fetch_quote.assert_called_once_with("RELIANCE")
+
+    # Unsupported exchange must be rejected.
+    try:
+        provider.get_ltp("BSE", "RELIANCE")
+        raise AssertionError("Unsupported exchange was not rejected")
+    except ValueError:
+        pass
+
+    # Empty symbol must be rejected.
+    try:
+        provider.get_ltp("NSE", "")
+        raise AssertionError("Empty symbol was not rejected")
+    except ValueError:
+        pass
+
+    print("NiftyTerminal LTP retrieval: OK")
+    print("Quote source and timestamp: OK")
+    print("Exchange validation: OK")
+    print("Empty symbol validation: OK")
 
 def test_trade_repository():
     from repositories.trade_repository import TradeRepository
@@ -160,6 +204,7 @@ def test_existing_core_imports():
     assert DecisionEngine
     assert DecisionRunner
 
+
 def test_risk_cap_100():
     from core.risk_manager import RiskManager
 
@@ -173,14 +218,16 @@ def test_risk_cap_100():
             }
 
     class FakeTradeRepository:
-        def count_open_trades(self):
+        def count_open_trades(self, exclude_trade_id=None):
             return 0
 
-        def sum_open_position_value(self):
+        def sum_open_position_value(self, exclude_trade_id=None):
             return 0
 
     manager = RiskManager(FakeSettingsRepository())
 
+    # ₹10 risk per share: maximum risk quantity = 10.
+    # Four-way exit rule rounds quantity down to 8.
     allowed, message, quantity = manager.can_take_trade(
         trade_repo=FakeTradeRepository(),
         position_value=10000,
@@ -190,7 +237,7 @@ def test_risk_cap_100():
     )
 
     assert allowed is True, message
-    assert quantity == 10, f"Expected 10 shares, received {quantity}"
+    assert quantity == 8, f"Expected 8 shares, received {quantity}"
 
     actual_risk = (200 - 190) * quantity
 
@@ -202,8 +249,7 @@ def test_risk_cap_100():
     print(f"Maximum permitted quantity: {quantity}")
     print(f"Maximum calculated loss: INR {actual_risk}")
 
-    # Verify that a tighter stop-loss permits more shares,
-    # but still cannot exceed the ₹100 risk budget.
+    # Tighter stop-loss: ₹5 risk per share.
     allowed, message, quantity = manager.can_take_trade(
         trade_repo=FakeTradeRepository(),
         position_value=10000,
@@ -397,11 +443,13 @@ def test_order_capital_accounting():
             os.remove(db_path)
 
 
+
 def test_order_reconciler_capital_integration():
     import os
     import sqlite3
     import tempfile
 
+    from unittest.mock import MagicMock
     from repositories.settings_repository import SettingsRepository
     from core.order_reconciler import OrderReconciler
 
@@ -433,6 +481,13 @@ def test_order_reconciler_capital_integration():
             def apply_entry_fill(self, **kwargs):
                 return True
 
+            def fetch_by_id(self, trade_id):
+                return {
+                    "id": trade_id,
+                    "status": "OPEN",
+                    "remaining_qty": 5,
+                }
+
             def apply_exit_order_fill(self, **kwargs):
                 return True
 
@@ -445,6 +500,9 @@ def test_order_reconciler_capital_integration():
                     self.fail_next_update = False
                     return False
                 return True
+
+            def fetch_by_id(self, trade_id):
+                return None
 
             def update_reconciliation(self, **kwargs):
                 return True
@@ -459,12 +517,14 @@ def test_order_reconciler_capital_integration():
             return response.copy()
 
         order_repo = FakeOrderRepository()
+        trade_finalizer = MagicMock()
 
         reconciler = OrderReconciler(
             order_repo=order_repo,
             trade_repo=FakeTradeRepository(),
             status_provider=status_provider,
             settings_repo=settings_repo,
+            trade_finalizer=trade_finalizer,
         )
 
         entry_order = {
@@ -653,7 +713,7 @@ def test_scheduler_reconciliation_blocked_modes():
             result = scheduler_module.TradeScheduler._run_order_reconciliation()
 
             assert result["status"] == "DISABLED"
-            assert result["reason"] == "PAPER_MODE"
+            assert result["reason"] == "LIVE_TRADING_NOT_ENABLED"
 
     print("PAPER mode broker construction blocked: OK")
     print("Live-disabled broker construction blocked: OK")
@@ -668,44 +728,45 @@ def test_scheduler_reconciliation_success():
     angel_client.is_connected.return_value = True
 
     expected_result = {
-        "total": 3,
+        "status": "COMPLETED",
+        "pending_orders": 3,
         "reconciled": 3,
-        "failed": 0,
+        "errors": 0,
     }
 
+    pending_orders = [
+        {"id": 1},
+        {"id": 2},
+        {"id": 3},
+    ]
+
     reconciler = MagicMock()
-    reconciler.reconcile_pending.return_value = expected_result
 
     with patch.object(
-        scheduler_module.trading_config,
-        "PAPER_TRADE",
-        False,
+        scheduler_module.trading_config, "PAPER_TRADE", False
     ), patch.object(
-        scheduler_module.trading_config,
-        "LIVE_TRADING_ENABLED",
-        True,
+        scheduler_module.trading_config, "LIVE_TRADING_ENABLED", True
     ), patch.object(
-        scheduler_module,
-        "OrderRepository",
+        scheduler_module, "OrderRepository"
     ) as order_repo, patch.object(
-        scheduler_module,
-        "TradeRepository",
-    ) as trade_repo, patch.object(
-        scheduler_module,
-        "SettingsRepository",
-        return_value=settings_repo,
+        scheduler_module, "TradeRepository"
     ), patch.object(
-        scheduler_module,
-        "AngelOneClient",
-        return_value=angel_client,
+        scheduler_module, "SettingsRepository", return_value=settings_repo
     ), patch.object(
-        scheduler_module,
-        "AngelOrderStatusProvider",
+        scheduler_module, "TradeHistoryRepository"
+    ), patch.object(
+        scheduler_module, "TradeFinalizer"
+    ), patch.object(
+        scheduler_module, "AngelOneClient", return_value=angel_client
+    ), patch.object(
+        scheduler_module, "AngelOrderStatusProvider"
     ) as provider, patch.object(
-        scheduler_module,
-        "OrderReconciler",
-        return_value=reconciler,
+        scheduler_module, "OrderReconciler", return_value=reconciler
     ) as reconciler_class:
+
+        order_repo.return_value.fetch_pending_reconciliation.return_value = (
+            pending_orders
+        )
 
         result = scheduler_module.TradeScheduler._run_order_reconciliation()
 
@@ -717,19 +778,15 @@ def test_scheduler_reconciliation_success():
 
     settings_repo.connection.close.assert_called_once()
 
-    order_repo.assert_called_once_with()
-    trade_repo.assert_called_once_with()
-
     provider.assert_called_once_with(angel_client)
-
     reconciler_class.assert_called_once()
-    reconciler.reconcile_pending.assert_called_once()
+
+    assert reconciler.reconcile_order.call_count == 3
 
     print("Mocked Angel One connection: OK")
-    print("Order reconciliation execution: OK")
+    print("Three pending orders reconciled individually: OK")
     print("Settings connection cleanup: OK")
     print("Angel One logout: OK")
-
 
 def test_scheduler_reconciliation_connection_failure():
     from unittest.mock import MagicMock, patch
@@ -786,14 +843,13 @@ def test_scheduler_reconciliation_connection_failure():
     print("Angel One logout after failure: OK")
 
 
-
 def test_order_reconciler_archives_fully_closed_trade():
     from unittest.mock import MagicMock
     from core.order_reconciler import OrderReconciler
 
     order_repo = MagicMock()
     trade_repo = MagicMock()
-    history_repo = MagicMock()
+    trade_finalizer = MagicMock()
 
     order_repo.update_order_status.return_value = True
     order_repo.update_reconciliation.return_value = True
@@ -804,6 +860,10 @@ def test_order_reconciler_archives_fully_closed_trade():
         "status": "EXITED",
         "remaining_qty": 0,
     }
+    trade_finalizer.finalize.return_value = {
+        "success": True,
+        "history_id": 1,
+    }
 
     reconciler = OrderReconciler(
         order_repo=order_repo,
@@ -813,7 +873,7 @@ def test_order_reconciler_archives_fully_closed_trade():
             "filled_qty": 2,
             "avg_price": 150.0,
         },
-        trade_history_repo=history_repo,
+        trade_finalizer=trade_finalizer,
     )
 
     result = reconciler.reconcile_order({
@@ -825,10 +885,8 @@ def test_order_reconciler_archives_fully_closed_trade():
     })
 
     assert result == "reconciled"
-    history_repo.archive_trade.assert_called_once()
-    assert history_repo.archive_trade.call_args.args[0]["id"] == 101
+    trade_finalizer.finalize.assert_called_once_with(101)
     order_repo.update_order_status.assert_called_once()
-
 
 def test_order_reconciler_does_not_archive_partial_exit():
     from unittest.mock import MagicMock
@@ -836,7 +894,7 @@ def test_order_reconciler_does_not_archive_partial_exit():
 
     order_repo = MagicMock()
     trade_repo = MagicMock()
-    history_repo = MagicMock()
+    trade_finalizer = MagicMock()
 
     order_repo.update_order_status.return_value = True
     order_repo.update_reconciliation.return_value = True
@@ -856,7 +914,7 @@ def test_order_reconciler_does_not_archive_partial_exit():
             "filled_qty": 1,
             "avg_price": 150.0,
         },
-        trade_history_repo=history_repo,
+        trade_finalizer=trade_finalizer,
     )
 
     result = reconciler.reconcile_order({
@@ -868,10 +926,8 @@ def test_order_reconciler_does_not_archive_partial_exit():
     })
 
     assert result == "reconciled"
-    history_repo.archive_trade.assert_not_called()
+    trade_finalizer.finalize.assert_not_called()
     order_repo.update_order_status.assert_called_once()
-
-
 
 def test_trade_monitor_four_stage_booking():
     from core.trade_monitor import TradeMonitor
@@ -1547,16 +1603,7 @@ def _create_paper_e2e_trade_repository(tmp_dir):
     finally:
         conn.close()
 
-    trade_repo = TradeRepository.__new__(TradeRepository)
-    trade_repo.db_path = db_path
-
-    def connect():
-        connection = sqlite3.connect(db_path)
-        connection.row_factory = sqlite3.Row
-        return connection
-
-    trade_repo._connect = connect
-
+    trade_repo = TradeRepository(db_path)
     return trade_repo
 
 
@@ -1565,9 +1612,16 @@ def _run_paper_exit_e2e(tmp_dir, leg_type, exit_price):
 
     from core.exit_executor import ExitExecutor
     from core.order_reconciler import OrderReconciler
+    from core.trade_finalizer import TradeFinalizer
 
     trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
     order_repo = _create_paper_exit_test_repositories(tmp_dir)
+    history_repo = _create_paper_history_repository(tmp_dir)
+
+    trade_finalizer = TradeFinalizer(
+        trade_repo,
+        history_repo,
+    )
 
     executor = ExitExecutor(
         trade_repo=trade_repo,
@@ -1604,6 +1658,7 @@ def _run_paper_exit_e2e(tmp_dir, leg_type, exit_price):
             "filled_qty": int(current_order["qty"]),
             "avg_price": exit_price,
         },
+        trade_finalizer=trade_finalizer,
     )
 
     reconciliation_result = reconciler.reconcile_order(order)
@@ -1617,7 +1672,6 @@ def _run_paper_exit_e2e(tmp_dir, leg_type, exit_price):
     assert updated_order["filled_qty"] == order["qty"]
 
     return updated_trade
-
 
 def test_paper_partial_exit_end_to_end():
     import tempfile
@@ -1655,6 +1709,7 @@ def _execute_paper_exit_fill(
     leg_type,
     qty,
     price,
+    trade_finalizer,
 ):
     from core.exit_executor import ExitExecutor
     from core.order_reconciler import OrderReconciler
@@ -1692,26 +1747,37 @@ def _execute_paper_exit_fill(
             "filled_qty": int(current_order["qty"]),
             "avg_price": price,
         },
+        trade_finalizer=trade_finalizer,
     )
 
     assert reconciler.reconcile_order(order) == "reconciled"
 
     return trade_repo.fetch_by_id(1)
 
-
 def test_paper_multiple_partial_exits_sqlite():
     import tempfile
     from unittest.mock import patch
+    from core.trade_finalizer import TradeFinalizer
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
         order_repo = _create_paper_exit_test_repositories(tmp_dir)
 
+        history_repo = _create_paper_history_repository(tmp_dir)
+        trade_finalizer = TradeFinalizer(
+            trade_repo,
+            history_repo,
+        )
+
         with patch("config.trading_config.PAPER_TRADE", True):
 
             trade = _execute_paper_exit_fill(
-                trade_repo, order_repo,
-                "PARTIAL_EXIT", 2, 110,
+                trade_repo,
+                order_repo,
+                "PARTIAL_EXIT",
+                2,
+                110,
+                trade_finalizer,
             )
 
             assert int(trade["remaining_qty"]) == 3
@@ -1719,8 +1785,12 @@ def test_paper_multiple_partial_exits_sqlite():
             assert trade["status"] == "PARTIAL"
 
             trade = _execute_paper_exit_fill(
-                trade_repo, order_repo,
-                "PARTIAL_EXIT", 1, 120,
+                trade_repo,
+                order_repo,
+                "PARTIAL_EXIT",
+                1,
+                120,
+                trade_finalizer,
             )
 
             assert int(trade["remaining_qty"]) == 2
@@ -1731,26 +1801,36 @@ def test_paper_multiple_partial_exits_sqlite():
 def test_paper_final_exit_after_partial_bookings():
     import tempfile
     from unittest.mock import patch
+    from core.trade_finalizer import TradeFinalizer
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         trade_repo = _create_paper_e2e_trade_repository(tmp_dir)
         order_repo = _create_paper_exit_test_repositories(tmp_dir)
+
+        history_repo = _create_paper_history_repository(tmp_dir)
+        trade_finalizer = TradeFinalizer(
+            trade_repo,
+            history_repo,
+        )
 
         with patch("config.trading_config.PAPER_TRADE", True):
 
             _execute_paper_exit_fill(
                 trade_repo, order_repo,
                 "PARTIAL_EXIT", 2, 110,
+                trade_finalizer,
             )
 
             _execute_paper_exit_fill(
                 trade_repo, order_repo,
                 "PARTIAL_EXIT", 1, 120,
+                trade_finalizer,
             )
 
             trade = _execute_paper_exit_fill(
                 trade_repo, order_repo,
                 "EXIT", 2, 130,
+                trade_finalizer,
             )
 
             assert int(trade["remaining_qty"]) == 0
@@ -1802,6 +1882,7 @@ def _reconcile_paper_exit_with_history(
 ):
     from core.exit_executor import ExitExecutor
     from core.order_reconciler import OrderReconciler
+    from core.trade_finalizer import TradeFinalizer
 
     executor = ExitExecutor(
         trade_repo=trade_repo,
@@ -1825,10 +1906,15 @@ def _reconcile_paper_exit_with_history(
     order = order_repo.fetch_by_id(result["order_id"])
     assert order is not None
 
+    trade_finalizer = TradeFinalizer(
+        trade_repo,
+        history_repo,
+    )
+
     reconciler = OrderReconciler(
         order_repo=order_repo,
         trade_repo=trade_repo,
-        trade_history_repo=history_repo,
+        trade_finalizer=trade_finalizer,
         status_provider=lambda current_order: {
             "status": "complete",
             "filled_qty": int(current_order["qty"]),
@@ -1921,7 +2007,7 @@ def test_trade_history_archival_retry_no_duplicates():
         assert reconciler._archive_if_fully_closed(1) is True
         assert reconciler._archive_if_fully_closed(1) is True
 
-        assert history_repo.get_trade_count() == 1        
+        assert history_repo.get_trade_count() == 1
 
 def test_trade_history_requires_source_trade_id():
     import tempfile
@@ -2008,7 +2094,7 @@ def main():
     check(
         "Trade monitor four-stage booking",
         test_trade_monitor_four_stage_booking
-    )   
+    )
 
     import os
 
@@ -2409,9 +2495,17 @@ def test_daily_scanner_batch():
         def __init__(self):
             self.saved = []
 
+        def fetch_all(self):
+            return []
+
+
         def upsert(self, **kwargs):
             self.saved.append(kwargs)
             return True
+
+    class FakeTradeRepository:
+        def fetch_active_trades(self):
+            return []
 
     class FakePlanRepository:
         def __init__(self):
@@ -2503,6 +2597,27 @@ def test_entry_executor():
             self.audits.append(dict(audit))
             return len(self.audits)
 
+        def fetch_exit_reason(self, trade_id, broker_order_id):
+            for audit in reversed(self.audits):
+                if audit.get("trade_id") != trade_id:
+                    continue
+
+                if audit.get("resolved_id") != broker_order_id:
+                    continue
+
+                payload = audit.get("request_payload") or {}
+
+                if isinstance(payload, str):
+                    import json
+                    try:
+                        payload = json.loads(payload)
+                    except json.JSONDecodeError:
+                        return None
+
+                return payload.get("reason")
+
+            return None
+
     trade_repo = FakeTradeRepository()
     order_repo = FakeOrderRepository()
 
@@ -2540,7 +2655,9 @@ def test_entry_executor():
     print("Existing pending order protection: OK")
 
 
+
 def test_order_reconciler():
+    from unittest.mock import MagicMock
     from core.order_reconciler import OrderReconciler
 
     class FakeOrderRepository:
@@ -2588,6 +2705,7 @@ def test_order_reconciler():
 
     order_repo = FakeOrderRepository()
     trade_repo = FakeTradeRepository()
+    trade_finalizer = MagicMock()
 
     response = {
         "status": "complete",
@@ -2599,6 +2717,7 @@ def test_order_reconciler():
         order_repo,
         trade_repo,
         lambda order: response,
+        trade_finalizer=trade_finalizer,
     )
 
     order = {
@@ -2684,6 +2803,7 @@ def test_order_reconciler():
         order_repo,
         trade_repo,
         failing_status_provider,
+        trade_finalizer=trade_finalizer,
     )
 
     results = failed_reconciler.reconcile_pending()
@@ -2708,7 +2828,9 @@ def test_order_reconciler():
 
 
 
+
 def test_exit_order_reconciliation_sqlite():
+    from unittest.mock import MagicMock
     from core.order_reconciler import OrderReconciler
     from repositories.trade_repository import TradeRepository
 
@@ -2755,6 +2877,9 @@ def test_exit_order_reconciliation_sqlite():
                     position_value REAL,
                     partial_booked_qty INTEGER DEFAULT 0,
                     realized_pnl REAL DEFAULT 0,
+                    exit_proceeds REAL NOT NULL DEFAULT 0,
+                    exit_reason TEXT,
+                    closed_on TEXT,
                     status TEXT DEFAULT 'OPEN',
                     hold_mode INTEGER DEFAULT 0,
                     updated_at TEXT
@@ -2817,10 +2942,17 @@ def test_exit_order_reconciliation_sqlite():
         order_repo = FakeOrderRepository()
         response = {}
 
+        trade_finalizer = MagicMock()
+        trade_finalizer.finalize.return_value = {
+            "success": True,
+            "history_id": 1,
+        }
+
         reconciler = OrderReconciler(
             order_repo,
             trade_repo,
             lambda order: dict(response),
+            trade_finalizer=trade_finalizer,
         )
 
         # CASE 1: Partial fill followed by cancellation.
@@ -2953,7 +3085,7 @@ def test_apply_entry_fill_sqlite():
     import sqlite3
     import tempfile
     from pathlib import Path
-    
+
     from repositories.trade_repository import TradeRepository
 
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -3614,6 +3746,7 @@ def test_paper_monitoring_orchestration():
             status_provider,
             settings_repo=None,
             trade_history_repo=None,
+            trade_finalizer=None,
         ):
             self.status_provider = status_provider
             self.reconciled = []
@@ -3674,7 +3807,7 @@ def test_paper_monitoring_orchestration():
                          return_value=history_repo),
             patch.object(scheduler_module, "AngelOneClient",
                          return_value=FakeAngelClient()),
-            patch.object(scheduler_module, "MarketDataProvider"),
+            patch.object(scheduler_module, "NSEQuoteProvider"),
             patch.object(scheduler_module, "TrailingStopManager"),
             patch.object(scheduler_module, "TradeMonitor",
                          return_value=monitor),

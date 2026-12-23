@@ -1,8 +1,8 @@
+
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from utils.logger import get_logger
-
 
 logger = get_logger(__name__)
 
@@ -16,8 +16,59 @@ class NSEMCPClient:
     def __init__(self):
         self.servers = self.SERVERS
 
-    async def call_tool(self, server_name, tool_name, arguments):
+    async def _connect(self, server_name):
+        if server_name not in self.servers:
+            raise ValueError(
+                f"Unknown NSE MCP server: {server_name}"
+            )
 
+        url = self.servers[server_name]
+
+        async with streamable_http_client(url) as streams:
+            read_stream, write_stream = streams
+
+            async with ClientSession(
+                read_stream,
+                write_stream,
+            ) as session:
+
+                await session.initialize()
+                yield session
+
+    async def list_tools(self, server_name):
+        if server_name not in self.servers:
+            raise ValueError(
+                f"Unknown NSE MCP server: {server_name}"
+            )
+
+        url = self.servers[server_name]
+
+        async with streamable_http_client(url) as streams:
+            read_stream, write_stream = streams
+
+            async with ClientSession(
+                read_stream,
+                write_stream,
+            ) as session:
+
+                await session.initialize()
+                result = await session.list_tools()
+
+                return [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    }
+                    for tool in result.tools
+                ]
+
+    async def call_tool(
+        self,
+        server_name,
+        tool_name,
+        arguments,
+    ):
         if server_name not in self.servers:
             raise ValueError(
                 f"Unknown NSE MCP server: {server_name}"
@@ -33,7 +84,6 @@ class NSEMCPClient:
 
         try:
             async with streamable_http_client(url) as streams:
-
                 read_stream, write_stream = streams
 
                 async with ClientSession(

@@ -41,23 +41,53 @@ class StockRepository:
                 f"in {self.db_path}"
             )
 
+
     def upsert_from_csv(self, row):
         """Insert or update one stock-master record from CSV data."""
+
         symbol = str(row.get("symbolName") or "").strip()
         token = str(row.get("token") or "").strip()
+
         symbol_name = str(
             row.get("name") or row.get("symbolName") or ""
         ).strip()
+
         trading_symbol = str(
             row.get("symbolnameltp") or symbol
         ).strip()
 
-        active_value = row.get("active", 0)
-        is_active = int(bool(active_value))
-
         if not symbol or not token:
-            logger.warning("Skipping invalid stock-master row: %s", row)
+            logger.warning(
+                "Skipping invalid stock-master row: %s",
+                row,
+            )
             return False
+
+        # Normalize CSV active values safely.
+        active_value = row.get("active", 0)
+
+        if isinstance(active_value, bool):
+            is_active = int(active_value)
+
+        elif isinstance(active_value, (int, float)):
+            is_active = int(active_value != 0)
+
+        else:
+            normalized_active = str(
+                active_value or ""
+            ).strip().lower()
+
+            if normalized_active in ("1", "true", "yes", "y"):
+                is_active = 1
+
+            elif normalized_active in ("0", "false", "no", "n", ""):
+                is_active = 0
+
+            else:
+                raise ValueError(
+                    f"Invalid active value for {symbol}: "
+                    f"{active_value!r}"
+                )
 
         try:
             with self.connection:
@@ -73,10 +103,14 @@ class StockRepository:
                         updated_on,
                         deactivated_on
                     )
-                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP,
-                            CURRENT_TIMESTAMP,
-                            CASE WHEN ? = 0 THEN CURRENT_TIMESTAMP
-                                 ELSE NULL END)
+                    VALUES (
+                        ?, ?, ?, ?, ?,
+                        CURRENT_TIMESTAMP,
+                        CURRENT_TIMESTAMP,
+                        CASE WHEN ? = 0
+                             THEN CURRENT_TIMESTAMP
+                             ELSE NULL END
+                    )
                     ON CONFLICT(symbol) DO UPDATE SET
                         symbol_name = excluded.symbol_name,
                         token = excluded.token,
@@ -102,7 +136,8 @@ class StockRepository:
 
         except sqlite3.Error:
             logger.exception(
-                "Failed to update stock master for %s", symbol
+                "Failed to update stock master for %s",
+                symbol,
             )
             raise
 
