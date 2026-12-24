@@ -1,5 +1,6 @@
 
 from datetime import datetime
+import math
 from uuid import uuid4
 
 import config.trading_config as trading_config
@@ -32,12 +33,27 @@ class ExitExecutor:
         self.symbol_resolver = symbol_resolver
         self.logger = get_logger(__name__)
 
-    def execute_partial_exit(self, trade_id, qty, reason="PARTIAL_BOOK"):
+    def execute_partial_exit(
+        self,
+        trade_id,
+        qty,
+        reason="PARTIAL_BOOK",
+        paper_fill_price=None,
+    ):
         return self._execute(
-            trade_id, qty, "PARTIAL_EXIT", reason
+            trade_id,
+            qty,
+            "PARTIAL_EXIT",
+            reason,
+            paper_fill_price,
         )
 
-    def execute_full_exit(self, trade_id, reason="EXIT"):
+    def execute_full_exit(
+        self,
+        trade_id,
+        reason="EXIT",
+        paper_fill_price=None,
+    ):
         trade = self.trade_repo.fetch_by_id(trade_id)
 
         if not trade:
@@ -48,9 +64,22 @@ class ExitExecutor:
         if qty <= 0:
             raise ValueError("No remaining quantity to exit.")
 
-        return self._execute(trade_id, qty, "EXIT", reason)
+        return self._execute(
+            trade_id,
+            qty,
+            "EXIT",
+            reason,
+            paper_fill_price,
+        )
 
-    def _execute(self, trade_id, qty, leg_type, reason):
+    def _execute(
+        self,
+        trade_id,
+        qty,
+        leg_type,
+        reason,
+        paper_fill_price=None,
+    ):
         trade = self.trade_repo.fetch_by_id(trade_id)
 
         if not trade:
@@ -89,7 +118,13 @@ class ExitExecutor:
 
         if trading_config.PAPER_TRADE:
             return self._execute_paper(
-                trade_id, trade, qty, leg_type, order_side, reason
+                trade_id,
+                trade,
+                qty,
+                leg_type,
+                order_side,
+                reason,
+                paper_fill_price,
             )
 
         if not getattr(trading_config, "LIVE_TRADING_ENABLED", False):
@@ -102,10 +137,38 @@ class ExitExecutor:
         )
 
     def _execute_paper(
-        self, trade_id, trade, qty, leg_type, order_side, reason
+        self,
+        trade_id,
+        trade,
+        qty,
+        leg_type,
+        order_side,
+        reason,
+        paper_fill_price=None,
     ):
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
         broker_order_id = f"PAPER-{leg_type}-{trade_id}-{timestamp}"
+
+        persisted_fill_price = None
+        paper_fill_at = None
+
+        if paper_fill_price is not None:
+            try:
+                persisted_fill_price = float(paper_fill_price)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    "PAPER fill price must be a positive finite number."
+                ) from exc
+
+            if (
+                not math.isfinite(persisted_fill_price)
+                or persisted_fill_price <= 0
+            ):
+                raise ValueError(
+                    "PAPER fill price must be a positive finite number."
+                )
+
+            paper_fill_at = datetime.now().astimezone().isoformat()
 
         order = {
             "trade_id": trade_id,
@@ -118,6 +181,11 @@ class ExitExecutor:
             "filled_qty": 0,
             "avg_price": 0,
             "status": "PENDING",
+            "paper_fill_qty": (
+                qty if persisted_fill_price is not None else None
+            ),
+            "paper_fill_price": persisted_fill_price,
+            "paper_fill_at": paper_fill_at,
         }
 
         order_id = self.order_repo.create_order(order)
@@ -142,6 +210,7 @@ class ExitExecutor:
             "qty": qty,
             "status": "PENDING",
             "order_mode": "PAPER",
+            "paper_fill_price": persisted_fill_price,
             "reason": reason,
         }
 

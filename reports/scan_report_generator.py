@@ -21,96 +21,89 @@ class ScanReportGenerator:
         else:
             generated_at = generated_at.astimezone(IST)
 
-        scan_date = generated_at.strftime("%Y-%m-%d")
+        scan_date = generated_at.strftime("%d %B %Y")
+        folder_date = generated_at.strftime("%Y-%m-%d")
         timestamp = generated_at.strftime("%H-%M-%S")
 
-        output_dir = REPORT_OUTPUT_DIR / scan_date
+        output_dir = REPORT_OUTPUT_DIR / folder_date
         output_dir.mkdir(parents=True, exist_ok=True)
 
         filename = output_dir / f"daily_scan_{timestamp}.pdf"
 
-        rows = []
+        results = summary.get("results", [])
 
         scan_status = summary.get(
             "scan_status",
             summary.get("status", "UNKNOWN"),
         )
 
-        summary_fields = [
-            ("Scan Status", scan_status),
-            ("Total Stocks", summary.get("total_symbols", 0)),
-            ("Eligible Stocks", summary.get("eligible_symbols", 0)),
-            ("Watchlist Excluded", summary.get("excluded_watchlist", 0)),
-            ("Active Trade Excluded", summary.get("excluded_active_trade", 0)),
-            ("Qualified Opportunities", summary.get("scanned", 0)),
-            ("Skipped Stocks", summary.get("skipped", 0)),
-            ("Insufficient Data", summary.get("insufficient_data", 0)),
-            ("No Signal", summary.get("no_signal", 0)),
-            ("Failed Stocks", summary.get("failed", 0)),
-            (
-                "Report Generation Status",
-                summary.get("report_generation_status", "NOT_AVAILABLE"),
-            ),
-            (
-                "Email Status",
-                summary.get("email_status", "NOT_ATTEMPTED"),
-            ),
+        # Main summary metrics.
+        metrics = [
+            ("Qualified Opportunities", summary.get("scanned", len(results))),
+            ("Total Stocks Scanned", summary.get("total_symbols", 0)),
+            ("Skipped", summary.get("skipped", 0)),
+            ("Processing Failures", summary.get("failed", 0)),
         ]
 
-        for label, value in summary_fields:
-            rows.append([
-                "SUMMARY",
-                label,
-                str(value),
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-            ])
+        # Additional counts.
+        details = [
+            ("Eligible Stocks", summary.get("eligible_symbols", 0)),
+            ("Watchlist Exclusions", summary.get("excluded_watchlist", 0)),
+            ("Active-Trade Exclusions", summary.get("excluded_active_trade", 0)),
+            ("Insufficient Data", summary.get("insufficient_data", 0)),
+            ("No Signal", summary.get("no_signal", 0)),
+        ]
 
-        for item in summary.get("results", []):
-            rows.append([
-                "OPPORTUNITY",
+        # Only qualified opportunities appear in this table.
+        opportunity_rows = []
+
+        for item in results:
+            opportunity_rows.append([
                 str(item.get("symbol", "")),
-                str(item.get("strategy", "")),
                 str(item.get("confidence", item.get("score", ""))),
                 str(item.get("entry", "")),
                 str(item.get("sl", "")),
                 str(item.get("target1", "")),
                 str(item.get("rr", "")),
-                "QUALIFIED",
             ])
 
-        for item in summary.get("failed_symbols", []):
-            rows.append([
-                "FAILED",
-                str(item.get("symbol", "")),
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                str(item.get("error", "")),
-            ])
+        system_status = [
+            ("Scan", str(scan_status)),
+            (
+                "Report Generation",
+                str(summary.get("report_generation_status", "NOT_AVAILABLE")),
+            ),
+            (
+                "Email",
+                str(summary.get("email_status", "NOT_ATTEMPTED")),
+            ),
+        ]
+
+        failed_count = summary.get("failed", 0)
+
+        diagnostics = (
+            f"{failed_count} failed records are excluded from the "
+            "opportunity table. Detailed failure information is maintained "
+            "separately in the diagnostic output."
+        )
 
         generated_path = PDFBase().build(
             filename=filename,
-            title=f"Daily Scan Report | {scan_date} {timestamp}",
+            title="TradeMadeEasy — Daily Scan Report",
+            subtitle=f"{scan_date} | NSE | First 100 active stocks",
+            summary_metrics=metrics,
+            summary_details=details,
             headers=[
-                "Type",
-                "Symbol / Description",
-                "Strategy",
+                "Symbol",
                 "Score",
                 "Entry",
-                "SL",
+                "Stop-loss",
                 "Target",
                 "RR",
-                "Status / Reason",
             ],
-            rows=rows,
+            rows=opportunity_rows,
+            system_status=system_status,
+            diagnostics=diagnostics,
             landscape_mode=True,
         )
 
@@ -127,3 +120,4 @@ class ScanReportGenerator:
             )
 
         return str(path)
+

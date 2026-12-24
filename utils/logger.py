@@ -39,8 +39,13 @@ def configure_logging():
     console_handler.setFormatter(formatter)
 
     root_logger.setLevel(logging.INFO)
+    
     root_logger.addHandler(file_handler)
     root_logger.addHandler(console_handler)
+    # Suppress repetitive HTTP transport INFO logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     setattr(root_logger, _CONFIGURED_ATTRIBUTE, True)
 
