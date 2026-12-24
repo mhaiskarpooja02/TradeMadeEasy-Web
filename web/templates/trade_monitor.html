@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block content %}
+<section class="panel">
+    <h2>Trade Monitor</h2>
+    <p class="note">
+        This page is prepared for independent PAPER trade monitoring. Monitor-only
+        backend controls are not implemented yet. The legacy full scheduler is
+        intentionally not connected to these controls.
+    </p>
+
+    <div class="kpis">
+        <div class="panel"><small>Monitor status</small><h2>NOT IMPLEMENTED</h2></div>
+        <div class="panel"><small>Last monitoring cycle</small><h2>Not available</h2></div>
+        <div class="panel"><small>Next monitoring cycle</small><h2>Not available</h2></div>
+    </div>
+
+    <button type="button" disabled title="Monitor-only backend controls are not implemented">
+        Start Trade Monitor
+    </button>
+    <button type="button" disabled title="Monitor-only backend controls are not implemented">
+        Stop Trade Monitor
+    </button>
+
+    <p role="status" class="note">
+        Start/Stop controls will be enabled after monitor-only scheduler endpoints
+        are implemented. No scheduler job is started from this page.
+    </p>
+</section>
+
+<section class="panel">
+    <h2>OPEN and PARTIAL Trades</h2>
+    <div class="tablewrap">
+        <table>
+            <thead><tr><th>ID</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Remaining Qty</th><th>Status</th></tr></thead>
+            <tbody>
+                {% for trade in active_trades %}
+                <tr>
+                    <td>{{ trade.id }}</td><td>{{ trade.symbol }}</td><td>{{ trade.side }}</td>
+                    <td>{{ trade.entry }}</td><td>{{ trade.remaining_qty }}</td><td>{{ trade.status }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6" class="empty">No OPEN or PARTIAL trades.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

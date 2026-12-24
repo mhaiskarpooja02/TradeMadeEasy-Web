@@ -1,8 +1,11 @@
 
 import logging
+import math
+from datetime import datetime
 from uuid import uuid4
 
 import config.trading_config as trading_config
+
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +36,7 @@ class EntryExecutor:
         self.angel_client = angel_client
         self.symbol_resolver = symbol_resolver
 
-    def execute(self, trade_id):
+    def execute(self, trade_id, paper_fill_price=None):
         trade = self.trade_repo.fetch_by_id(trade_id)
 
         if not trade:
@@ -53,10 +56,13 @@ class EntryExecutor:
 
             if not symbol:
                 raise ValueError("Trade symbol is missing.")
+
             if side not in ("BUY", "SELL"):
                 raise ValueError("Invalid trade side.")
+
             if qty <= 0:
                 raise ValueError("Trade quantity must be positive.")
+
             if entry <= 0:
                 raise ValueError("Entry price must be positive.")
 
@@ -76,7 +82,12 @@ class EntryExecutor:
 
         if trading_config.PAPER_TRADE:
             return self._execute_paper(
-                trade_id, trade, symbol, side, qty
+                trade_id,
+                trade,
+                symbol,
+                side,
+                qty,
+                paper_fill_price,
             )
 
         if not getattr(trading_config, "LIVE_TRADING_ENABLED", False):
@@ -89,7 +100,32 @@ class EntryExecutor:
             trade_id, trade, symbol, side, qty
         )
 
-    def _execute_paper(self, trade_id, trade, symbol, side, qty):
+    def _execute_paper(
+        self,
+        trade_id,
+        trade,
+        symbol,
+        side,
+        qty,
+        paper_fill_price,
+    ):
+        try:
+            paper_fill_price = float(paper_fill_price)
+
+            if (
+                not math.isfinite(paper_fill_price)
+                or paper_fill_price <= 0
+            ):
+                raise ValueError(
+                    "A valid PAPER fill price is required."
+                )
+
+        except (TypeError, ValueError):
+            return self._result(
+                False,
+                "A valid PAPER fill price is required.",
+            )
+
         broker_order_id = f"PAPER-{uuid4().hex}"
 
         order = {
@@ -100,9 +136,16 @@ class EntryExecutor:
             "order_mode": "PAPER",
             "side": side,
             "qty": qty,
+
+            # Accounting fields remain unchanged until reconciliation.
             "filled_qty": 0,
             "avg_price": 0,
             "status": "PENDING",
+
+            # Persist the original simulated fill for safe recovery.
+            "paper_fill_qty": qty,
+            "paper_fill_price": paper_fill_price,
+            "paper_fill_at": datetime.now().astimezone().isoformat(),
         }
 
         try:
@@ -114,23 +157,39 @@ class EntryExecutor:
                     "CANCELLED",
                     rejection_reason="Trade was no longer READY.",
                 )
+
                 self._record_audit(
-                    trade_id, trade, qty, side, broker_order_id,
-                    "CANCELLED", order, "PAPER",
+                    trade_id,
+                    trade,
+                    qty,
+                    side,
+                    broker_order_id,
+                    "CANCELLED",
+                    order,
+                    "PAPER",
                 )
+
                 return self._result(
                     False,
                     "Trade could not be moved to ENTRY_IN_PROGRESS.",
                 )
 
             self._record_audit(
-                trade_id, trade, qty, side, broker_order_id,
-                "SUBMITTED", order, "PAPER",
+                trade_id,
+                trade,
+                qty,
+                side,
+                broker_order_id,
+                "SUBMITTED",
+                order,
+                "PAPER",
             )
 
             logger.info(
                 "PAPER entry order created: %s qty=%s order_id=%s",
-                symbol, qty, order_id,
+                symbol,
+                qty,
+                order_id,
             )
 
             return {
@@ -142,12 +201,16 @@ class EntryExecutor:
                 "symbol": symbol,
                 "side": side,
                 "qty": qty,
+                "paper_fill_price": paper_fill_price,
                 "status": "PENDING",
                 "order_mode": "PAPER",
             }
 
         except Exception as exc:
-            logger.exception("PAPER entry execution failed: %s", trade_id)
+            logger.exception(
+                "PAPER entry execution failed: %s",
+                trade_id,
+            )
             return self._result(False, str(exc))
 
     def _execute_live(self, trade_id, trade, symbol, side, qty):
@@ -164,6 +227,7 @@ class EntryExecutor:
             )
 
         resolved = self.symbol_resolver.resolve(symbol)
+
         if not resolved:
             return self._result(
                 False,
@@ -187,9 +251,13 @@ class EntryExecutor:
 
         try:
             order_id = self.order_repo.create_order(order)
+
         except Exception as exc:
             logger.exception("Could not save LIVE entry intent.")
-            return self._result(False, f"Local order save failed: {exc}")
+            return self._result(
+                False,
+                f"Local order save failed: {exc}",
+            )
 
         params = self._build_order_params(resolved, side, qty)
 
@@ -207,10 +275,19 @@ class EntryExecutor:
                 "SUBMISSION_UNKNOWN",
                 rejection_reason=str(exc),
             )
+
             self._record_audit(
-                trade_id, trade, qty, side, local_reference,
-                "SUBMISSION_UNKNOWN", params, "ANGEL_ONE", str(exc),
+                trade_id,
+                trade,
+                qty,
+                side,
+                local_reference,
+                "SUBMISSION_UNKNOWN",
+                params,
+                "ANGEL_ONE",
+                str(exc),
             )
+
             return self._result(
                 False,
                 "Submission outcome is unknown. Check Angel One orders "
@@ -219,7 +296,8 @@ class EntryExecutor:
 
         try:
             if not self.order_repo.update_broker_order_id(
-                order_id, broker_order_id
+                order_id,
+                broker_order_id,
             ):
                 raise RuntimeError("Could not save broker order ID.")
 
@@ -228,8 +306,14 @@ class EntryExecutor:
             promoted = self.trade_repo.promote_if_ready(trade_id)
 
             self._record_audit(
-                trade_id, trade, qty, side, broker_order_id,
-                "SUBMITTED", params, "ANGEL_ONE",
+                trade_id,
+                trade,
+                qty,
+                side,
+                broker_order_id,
+                "SUBMITTED",
+                params,
+                "ANGEL_ONE",
                 response=response,
             )
 
@@ -252,6 +336,7 @@ class EntryExecutor:
             logger.exception(
                 "Broker accepted entry but local finalization failed."
             )
+
             return {
                 "success": True,
                 "message": (

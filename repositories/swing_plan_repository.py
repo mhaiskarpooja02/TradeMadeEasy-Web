@@ -266,6 +266,13 @@ class SwingPlanRepository:
 
         return [dict(row) for row in rows]
 
+    def fetch_by_id(self, plan_id):
+        row = self.connection.execute(
+            f"SELECT * FROM {self.TABLE} WHERE id = ?",
+            (plan_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
     def get_active_plan(self, symbol):
         row = self.connection.execute(
             """
@@ -384,6 +391,22 @@ class SwingPlanRepository:
                 'TRIGGERED'
             )
             """
+        ).fetchall()
+
+        return {row["id"] for row in rows}
+
+    def get_valid_approved_plan_ids(self, today):
+        rows = self.connection.execute(
+            f"""
+            SELECT id
+            FROM {self.TABLE}
+            WHERE status = 'APPROVED'
+              AND (
+                  expiry_date IS NULL
+                  OR expiry_date >= ?
+              )
+            """,
+            (today,),
         ).fetchall()
 
         return {row["id"] for row in rows}

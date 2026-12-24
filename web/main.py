@@ -1,16 +1,33 @@
-
+﻿
 from pathlib import Path
+import json
 import sqlite3
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+
 from web.scheduler_control import scheduler_controller
 from web.scan_control import scan_controller
-import json
+
 from utils.logger import get_logger
+
+from repositories.watchlist_repository import WatchlistRepository
+from repositories.swing_plan_repository import SwingPlanRepository
+from repositories.trade_repository import TradeRepository
+from repositories.order_repository import OrderRepository
+from repositories.settings_repository import SettingsRepository
+from repositories.trade_history_repository import TradeHistoryRepository
+
+from providers.nse_quote_provider import NSEQuoteProvider
+
+from core.entry_executor import EntryExecutor
+from core.trade_finalizer import TradeFinalizer
+from core.order_reconciler import OrderReconciler
+from core.watchlist_entry_service import WatchlistEntryService
+
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DB_DIR = BASE_DIR / "dbdata"
@@ -36,21 +53,26 @@ ENGINE_STARTED = False
 
 NAV_GROUPS = [
     {
-        "label": "TRADING",
-        "keys": ["home", "dashboard", "active-trades", "trade-history", "order-history"],
-        "items": [
-            {"key": "home", "label": "Home", "url": "/", "icon": "⌂"},
-            {"key": "dashboard", "label": "Dashboard", "url": "/dashboard", "icon": "▦"},
-            {"key": "active-trades", "label": "Active Trades", "url": "/active-trades", "icon": "◈"},
-            {"key": "trade-history", "label": "Trade History", "url": "/trade-history", "icon": "↶"},
-            {"key": "order-history", "label": "Order History", "url": "/order-history", "icon": "☷"},
+        "kind": "primary",
+        "keys": [
+            "dashboard", "scanner", "watchlist-entry", "trade-monitor",
+            "trade-history", "order-history",
         ],
-    },
-    {
-        "label": "OPERATIONS",
-        "keys": ["scheduler"],
         "items": [
-            {"key": "scheduler", "label": "Scheduler", "url": "/scheduler", "icon": "◷"},
+            {"key": "dashboard", "label": "Dashboard", "url": "/dashboard", "icon": "▦"},
+            {
+                "key": "operation",
+                "label": "Operation",
+                "icon": "◷",
+                "keys": ["scanner", "watchlist-entry", "trade-monitor"],
+                "items": [
+                    {"key": "scanner", "label": "Scanner", "url": "/scanner", "icon": "◉"},
+                    {"key": "watchlist-entry", "label": "Watchlist & Entry Evaluation", "url": "/watchlist-entry", "icon": "☷"},
+                    {"key": "trade-monitor", "label": "Trade Monitor", "url": "/trade-monitor", "icon": "◷"},
+                ],
+            },
+            {"key": "trade-history", "label": "Trade History", "url": "/trade-history", "icon": "↶"},
+            {"key": "order-history", "label": "Order History", "url": "/order-history", "icon": "☰"},
         ],
     },
     {
@@ -97,6 +119,7 @@ def db_one(database: str, query: str, params: tuple = ()) -> dict:
 
 CONFIG_DIR = BASE_DIR / "config"
 
+
 def load_json_config(filename: str) -> dict:
     path = CONFIG_DIR / filename
 
@@ -115,16 +138,21 @@ def secret_status(value) -> str:
     return "Configured (hidden)" if value else "Not configured"
 
 
-
 def money(value: Any) -> str:
     try:
-        return f"₹{float(value or 0):,.2f}"
+        return f"â‚¹{float(value or 0):,.2f}"
     except (TypeError, ValueError):
-        return "₹0.00"
+        return "â‚¹0.00"
 
 
-def render(request: Request, template: str, key: str,
-           title: str, description: str, **data):
+def render(
+    request: Request,
+    template: str,
+    key: str,
+    title: str,
+    description: str,
+    **data
+):
     context = {
         "request": request,
         "nav_groups": NAV_GROUPS,
@@ -187,36 +215,32 @@ async def dashboard(request: Request):
         "SELECT * FROM tradefriend_settings ORDER BY id DESC LIMIT 1"
     )
 
-    active_trades = db_rows(
+    trade_status_rows = db_rows(
         "tradefriend_trades.db",
         """
-        SELECT *
+        SELECT UPPER(status) AS status, COUNT(*) AS total
         FROM tradefriend_trades
-        WHERE UPPER(status) IN ('OPEN', 'PARTIAL')
-        ORDER BY id DESC
+        WHERE UPPER(status) IN ('READY', 'OPEN', 'PARTIAL')
+        GROUP BY UPPER(status)
         """
     )
+    trade_counts = {"READY": 0, "OPEN": 0, "PARTIAL": 0}
+    trade_counts.update({
+        row["status"]: row["total"]
+        for row in trade_status_rows
+        if row.get("status") in trade_counts
+    })
 
-    history = db_rows(
-        "tradefriend_trade_history.db",
-        """
-        SELECT *
-        FROM tradefriend_trade_history
-        ORDER BY id DESC
-        LIMIT 15
-        """
-    )
+    watchlist_repo = WatchlistRepository()
 
-    pnl = db_one(
-        "tradefriend_realized_pnl.db",
-        """
-        SELECT
-            COALESCE(SUM(pnl_amount), 0) AS total_pnl,
-            COALESCE(SUM(CASE WHEN pnl_amount > 0 THEN 1 ELSE 0 END), 0) AS wins,
-            COALESCE(SUM(CASE WHEN pnl_amount < 0 THEN 1 ELSE 0 END), 0) AS losses
-        FROM tradefriend_realized_pnl
-        """
-    )
+    try:
+        watchlist = [
+            item
+            for item in watchlist_repo.fetch_all()
+            if str(item.get("status") or "").strip().upper() != "ARCHIVED"
+        ]
+    finally:
+        watchlist_repo.close()
 
     used_capital = (
         float(settings.get("max_swing_capital") or 0)
@@ -224,14 +248,72 @@ async def dashboard(request: Request):
     )
 
     return render(
-        request, "dashboard.html", "dashboard",
-        "Dashboard", "Portfolio overview from your existing databases",
+        request,
+        "dashboard.html",
+        "dashboard",
+        "Dashboard",
+        "System and workflow overview",
         settings=settings,
-        active_trades=active_trades,
-        history=history,
-        summary=pnl,
+        watchlist_count=len(watchlist),
+        trade_counts=trade_counts,
         used_capital=used_capital,
+        scheduler_state=scheduler_controller.status().get("state", "UNKNOWN"),
         money=money
+    )
+
+
+@app.get("/scanner", response_class=HTMLResponse)
+async def scanner_page(request: Request):
+    return render(
+        request,
+        "scanner.html",
+        "scanner",
+        "Scanner",
+        "Run Initial Scan and prepare approved READY trades",
+        scan=scan_controller.status(),
+    )
+
+
+@app.get("/watchlist-entry", response_class=HTMLResponse)
+async def watchlist_entry_page(request: Request):
+    watchlist_repo = WatchlistRepository()
+    try:
+        watchlist = [
+            item
+            for item in watchlist_repo.fetch_all()
+            if str(item.get("status") or "").strip().upper() != "ARCHIVED"
+        ]
+    finally:
+        watchlist_repo.close()
+
+    return render(
+        request,
+        "watchlist_entry.html",
+        "watchlist-entry",
+        "Watchlist & Entry Evaluation",
+        "Review Watchlist records and manually evaluate PAPER entry eligibility",
+        watchlist=watchlist,
+    )
+
+
+@app.get("/trade-monitor", response_class=HTMLResponse)
+async def trade_monitor_page(request: Request):
+    active_trades = db_rows(
+        "tradefriend_trades.db",
+        """
+        SELECT id, symbol, side, entry, remaining_qty, status
+        FROM tradefriend_trades
+        WHERE UPPER(status) IN ('OPEN', 'PARTIAL')
+        ORDER BY id DESC
+        """
+    )
+    return render(
+        request,
+        "trade_monitor.html",
+        "trade-monitor",
+        "Trade Monitor",
+        "PAPER monitoring controls are not yet available",
+        active_trades=active_trades,
     )
 
 
@@ -313,11 +395,60 @@ async def order_history(request: Request):
         """
     )
 
+    trade_ids = list(dict.fromkeys(
+        row.get("trade_id")
+        for row in rows
+        if row.get("trade_id") is not None
+    ))
+    symbol_by_trade_id = {}
+
+    if trade_ids:
+        placeholders = ", ".join("?" for _ in trade_ids)
+        trade_rows = db_rows(
+            "tradefriend_trades.db",
+            f"""
+            SELECT id, symbol
+            FROM tradefriend_trades
+            WHERE id IN ({placeholders})
+            """,
+            tuple(trade_ids),
+        )
+        symbol_by_trade_id = {
+            row["id"]: row.get("symbol")
+            for row in trade_rows
+        }
+
+        missing_trade_ids = [
+            trade_id for trade_id in trade_ids
+            if trade_id not in symbol_by_trade_id
+        ]
+
+        if missing_trade_ids:
+            history_placeholders = ", ".join(
+                "?" for _ in missing_trade_ids
+            )
+            history_rows = db_rows(
+                "tradefriend_trade_history.db",
+                f"""
+                SELECT source_trade_id, symbol
+                FROM tradefriend_trade_history
+                WHERE source_trade_id IN ({history_placeholders})
+                """,
+                tuple(missing_trade_ids),
+            )
+            symbol_by_trade_id.update({
+                row["source_trade_id"]: row.get("symbol")
+                for row in history_rows
+            })
+
+    for row in rows:
+        row["symbol"] = symbol_by_trade_id.get(row.get("trade_id")) or ""
+
     return render(
         request, "data_table.html", "orders",
         "Order History", "Historical application order records",
         columns=[
-            "id", "trade_id", "broker", "broker_order_id",
+            "id", "trade_id", "symbol", "broker", "broker_order_id",
             "leg_type", "order_mode", "side", "qty",
             "filled_qty", "avg_price", "status",
             "rejection_reason", "created_on"
@@ -378,10 +509,8 @@ async def settings(request: Request):
 # ANGEL ONE CONFIGURATION
 # ---------------------------------------------------------
 
-
 @app.get("/broker-config", response_class=HTMLResponse)
 async def broker_config(request: Request):
-
     credentials = load_json_config("credentials.json")
     indicators = load_json_config("indicator_helper.json")
 
@@ -394,7 +523,6 @@ async def broker_config(request: Request):
         "SELECT * FROM tradefriend_order_config ORDER BY id DESC LIMIT 1"
     )
 
-    # Never pass API secrets, PIN, TOTP or email password to the browser.
     angel_view = {
         "username": angel.get("USERNAME", ""),
         "api_key_status": secret_status(angel.get("API_KEY")),
@@ -426,7 +554,6 @@ async def broker_config(request: Request):
         email=email_view,
         config=order_config,
     )
-
 
 
 # ---------------------------------------------------------
@@ -474,6 +601,11 @@ async def api_status():
         "database_directory_exists": DB_DIR.exists(),
         "mode": "READ_ONLY"
     }
+
+
+# ---------------------------------------------------------
+# SCHEDULER
+# ---------------------------------------------------------
 
 @app.get("/scheduler", response_class=HTMLResponse)
 async def scheduler_page(request: Request):
@@ -533,3 +665,101 @@ async def start_initial_scan():
 @app.get("/api/scan/status")
 async def initial_scan_status():
     return scan_controller.status()
+
+
+@app.post("/api/scan/retry-decisions")
+async def retry_scan_decisions():
+    """Retry Stage 1 decision processing without running DailyScanner again."""
+    return scan_controller.retry_decisions()
+
+
+# ---------------------------------------------------------
+# MANUAL WATCHLIST ENTRY EVALUATION - PAPER ONLY
+# ---------------------------------------------------------
+
+@app.post("/api/watchlist/evaluate-entries")
+def evaluate_watchlist_entries():
+    logger.info("WATCHLIST ENTRY API | Evaluation request received.")
+
+    repositories = []
+
+    try:
+        watchlist_repo = WatchlistRepository()
+        swing_plan_repo = SwingPlanRepository()
+        trade_repo = TradeRepository()
+        order_repo = OrderRepository()
+        settings_repo = SettingsRepository()
+        trade_history_repo = TradeHistoryRepository()
+
+        repositories = [
+            watchlist_repo,
+            swing_plan_repo,
+            trade_repo,
+            order_repo,
+            settings_repo,
+            trade_history_repo,
+        ]
+
+        quote_provider = NSEQuoteProvider()
+
+        entry_executor = EntryExecutor(
+            trade_repo=trade_repo,
+            order_repo=order_repo,
+            angel_client=None,
+        )
+
+        trade_finalizer = TradeFinalizer(
+            trade_repo,
+            trade_history_repo,
+        )
+
+        def order_reconciler_factory(status_provider):
+            return OrderReconciler(
+                order_repo=order_repo,
+                trade_repo=trade_repo,
+                status_provider=status_provider,
+                settings_repo=settings_repo,
+                trade_finalizer=trade_finalizer,
+            )
+
+        service = WatchlistEntryService(
+            watchlist_repo=watchlist_repo,
+            swing_plan_repo=swing_plan_repo,
+            trade_repo=trade_repo,
+            quote_provider=quote_provider,
+            entry_executor=entry_executor,
+            order_repo=order_repo,
+            order_reconciler_factory=order_reconciler_factory,
+        )
+
+        result = service.evaluate()
+
+        logger.info(
+            "WATCHLIST ENTRY API | Completed. Success=%s, Summary=%s",
+            result.get("success"),
+            result.get("summary"),
+        )
+
+        return result
+
+    except Exception:
+        logger.exception(
+            "WATCHLIST ENTRY API | Evaluation failed."
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Watchlist entry evaluation failed. Check application logs."
+        )
+
+    finally:
+        for repository in repositories:
+            close_method = getattr(repository, "close", None)
+
+            if callable(close_method):
+                try:
+                    close_method()
+                except Exception:
+                    logger.exception(
+                        "WATCHLIST ENTRY API | Repository close failed: %s",
+                        type(repository).__name__,
+                    )

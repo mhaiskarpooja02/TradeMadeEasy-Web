@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+
+{% block content %}
+<section class="panel">
+    <h2>Initial Scan and Decision Preparation</h2>
+    <p class="note">
+        Run DailyScanner, then DecisionRunner after a completed scan. This page
+        prepares READY trades and never submits entry orders.
+    </p>
+
+    <div class="kpis">
+        <div class="panel"><small>Scanner status</small><h2 id="scan-status">{{ scan.status }}</h2></div>
+        <div class="panel"><small>Decision status</small><h2 id="decision-status">{{ scan.decision_status }}</h2></div>
+        <div class="panel"><small>Operation status</small><h2 id="operation-status">{{ scan.operation_status }}</h2></div>
+    </div>
+
+    <button id="start-scan-button" type="button" onclick="startInitialScan()">
+        Run Initial Scan
+    </button>
+    <button id="retry-decisions-button" type="button" onclick="retryDecisions()">
+        Retry DecisionRunner
+    </button>
+    <p id="scan-message" class="note">{{ scan.message }}</p>
+    <p class="note">Run ID: <span id="scan-run-id">{{ scan.run_id or "—" }}</span></p>
+    <p class="note">Started: <span id="scan-started-at">{{ scan.started_at or "—" }}</span></p>
+    <p class="note">Completed: <span id="scan-completed-at">{{ scan.completed_at or "—" }}</span></p>
+
+    <div class="kpis">
+        <div class="panel"><small>Processed</small><h2 id="scan-processed">{{ scan.processed or 0 }} / {{ scan.total or 0 }}</h2></div>
+        <div class="panel"><small>Qualified</small><h2 id="scan-qualified">{{ scan.scanned or 0 }}</h2></div>
+        <div class="panel"><small>Failed</small><h2 id="scan-failed">{{ scan.failed or 0 }}</h2></div>
+        <div class="panel"><small>Decision approved</small><h2 id="decision-approved">{{ (scan.decision_summary or {}).get("approved", 0) }}</h2></div>
+    </div>
+
+    <div id="scan-errors" class="panel" {% if not scan.errors or (not scan.errors.scan and not scan.errors.decision) %}hidden{% endif %}>
+        <h3>Errors</h3>
+        <p>Scanner: <span id="scan-error">{{ scan.errors.scan or "None" }}</span></p>
+        <p>DecisionRunner: <span id="decision-error">{{ scan.errors.decision or "None" }}</span></p>
+    </div>
+
+    <h3>Qualifying scan results</h3>
+    <div class="tablewrap">
+        <table>
+            <thead>
+                <tr><th>Symbol</th><th>Confidence</th><th>Entry</th><th>Stop Loss</th><th>Target</th><th>Risk / Reward</th></tr>
+            </thead>
+            <tbody id="scan-results">
+                {% for item in scan.results or [] %}
+                <tr>
+                    <td>{{ item.symbol or "—" }}</td><td>{{ item.confidence or item.score or "—" }}</td>
+                    <td>{{ item.entry or "—" }}</td><td>{{ item.sl or "—" }}</td>
+                    <td>{{ item.target1 or "—" }}</td><td>{{ item.rr or "—" }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6" class="empty">No qualifying scan results available.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    <p class="note">Persistent run history is not exposed on this page yet; the current/latest run is shown.</p>
+</section>
+
+<script>
+let scanRequestPending = false;
+
+function setText(id, value, fallback = "—") {
+    const element = document.getElementById(id);
+    if (element) element.textContent = value == null || value === "" ? fallback : String(value);
+}
+
+async function startInitialScan() {
+    await startScanRequest("/api/scan/start");
+}
+
+async function retryDecisions() {
+    await startScanRequest("/api/scan/retry-decisions");
+}
+
+async function startScanRequest(url) {
+    scanRequestPending = true;
+    document.getElementById("start-scan-button").disabled = true;
+    document.getElementById("retry-decisions-button").disabled = true;
+    try {
+        const response = await fetch(url, { method: "POST" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "Scanner request failed.");
+        renderScanStatus(data);
+    } catch (error) {
+        setText("scan-message", error.message);
+    } finally {
+        scanRequestPending = false;
+        refreshScanStatus();
+    }
+}
+
+function renderScanStatus(data) {
+    setText("scan-status", data.status, "IDLE");
+    setText("decision-status", data.decision_status, "NOT_STARTED");
+    setText("operation-status", data.operation_status, "IDLE");
+    setText("scan-message", data.message, "");
+    setText("scan-run-id", data.run_id);
+    setText("scan-started-at", data.started_at);
+    setText("scan-completed-at", data.completed_at);
+    setText("scan-processed", `${data.processed || 0} / ${data.total || 0}`);
+    setText("scan-qualified", data.scanned || 0, "0");
+    setText("scan-failed", data.failed || 0, "0");
+    setText("decision-approved", (data.decision_summary || {}).approved || 0, "0");
+
+    const active = scanRequestPending || data.operation_status === "RUNNING";
+    document.getElementById("start-scan-button").disabled = active;
+    document.getElementById("retry-decisions-button").disabled = active ||
+        data.scan_status !== "COMPLETED" || data.decision_status === "COMPLETED";
+
+    const errors = data.errors || {};
+    setText("scan-error", errors.scan || "None");
+    setText("decision-error", errors.decision || "None");
+    document.getElementById("scan-errors").hidden = !errors.scan && !errors.decision;
+
+    const body = document.getElementById("scan-results");
+    body.replaceChildren();
+    const results = Array.isArray(data.results) ? data.results : [];
+    if (!results.length) {
+        const row = body.insertRow();
+        const cell = row.insertCell();
+        cell.colSpan = 6;
+        cell.className = "empty";
+        cell.textContent = "No qualifying scan results available.";
+        return;
+    }
+    results.forEach(item => {
+        const row = body.insertRow();
+        [item.symbol, item.confidence ?? item.score, item.entry, item.sl, item.target1, item.rr]
+            .forEach(value => {
+                const cell = row.insertCell();
+                cell.textContent = value == null ? "—" : String(value);
+            });
+    });
+}
+
+async function refreshScanStatus() {
+    try {
+        const response = await fetch("/api/scan/status");
+        if (response.ok) renderScanStatus(await response.json());
+    } catch (error) {
+        setText("scan-message", `Status refresh failed: ${error.message}`);
+    }
+}
+
+document.getElementById("retry-decisions-button").disabled =
+    {{ "true" if scan.operation_status == "RUNNING" or scan.scan_status != "COMPLETED" or scan.decision_status == "COMPLETED" else "false" }};
+document.getElementById("start-scan-button").disabled =
+    {{ "true" if scan.operation_status == "RUNNING" else "false" }};
+setInterval(refreshScanStatus, 3000);
+</script>
+{% endblock %}

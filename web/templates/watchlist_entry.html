@@ -1,0 +1,287 @@
+﻿
+{% extends "base.html" %}
+
+{% block content %}
+
+<section class="panel">
+
+<div id="watchlist">
+
+        <h2>Watchlist &amp; Entry Evaluation</h2>
+
+        <div style="margin: 12px 0 18px;">
+            <button
+                id="evaluateEntriesBtn"
+                type="button"
+                onclick="evaluateWatchlistEntries()"
+                style="padding: 11px 20px; cursor: pointer;"
+            >
+                âš¡ Check Entry Conditions & Execute Eligible Trades
+            </button>
+
+            <span id="entryProcessing" class="note" style="margin-left: 12px;">
+                Manual evaluation
+            </span>
+        </div>
+
+        <div id="entryResults" class="panel" style="display:none; margin-bottom:18px;">
+            <h3>Entry Evaluation Results</h3>
+            <div id="entryResultsContent"></div>
+        </div>
+
+        <p class="note">
+            Review your watchlist and manually initiate entry-condition evaluation.
+            Only PAPER entries where planned entry â‰¤ LTP â‰¤ planned entry + â‚¹2 are eligible.
+            A later evaluation retries the persisted PAPER order for ENTRY_IN_PROGRESS trades.
+            If that order is missing, ambiguous, or lacks its stored fill details, review is required.
+        </p>
+
+        <div class="tablewrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Symbol</th>
+                        <th>Strategy</th>
+                        <th>Bias</th>
+                        <th>Score</th>
+                        <th>Status</th>
+                    </tr>
+                </thead>
+
+                <tbody id="watchlistRows">
+                    {% if watchlist %}
+                        {% for item in watchlist %}
+                        <tr class="watchlist-row">
+                            <td>{{ item["symbol"] }}</td>
+                            <td>{{ item["strategy"] }}</td>
+                            <td>{{ item["bias"] }}</td>
+                            <td>{{ item["score"] }}</td>
+                            <td>{{ item["status"] }}</td>
+                        </tr>
+                        {% endfor %}
+                    {% else %}
+                        <tr>
+                            <td colspan="5" class="empty">
+                                No watchlist stocks available.
+                            </td>
+                        </tr>
+                    {% endif %}
+                </tbody>
+            </table>
+        </div>
+
+        <div
+            id="watchlistPagination"
+            style="display:flex; align-items:center; justify-content:flex-end; gap:10px; margin-top:12px; flex-wrap:wrap;"
+        >
+            <label for="watchlistPageSize" class="note">Rows per page</label>
+            <select id="watchlistPageSize" aria-label="Watchlist rows per page">
+                <option value="10" selected>10</option>
+                <option value="25">25</option>
+                <option value="50">50</option>
+            </select>
+            <span id="watchlistRange" class="note" aria-live="polite"></span>
+            <button id="watchlistPrevious" type="button">Previous</button>
+            <button id="watchlistNext" type="button">Next</button>
+        </div>
+
+    </div>
+</section>
+
+<p class="note">
+    LIVE trading is not enabled by this Dashboard workflow.
+    Entry evaluation will use the PAPER execution path only.
+</p>
+
+<script>
+(() => {
+    const rows = Array.from(
+        document.querySelectorAll("#watchlistRows .watchlist-row")
+    );
+    const pageSize = document.getElementById("watchlistPageSize");
+    const range = document.getElementById("watchlistRange");
+    const previous = document.getElementById("watchlistPrevious");
+    const next = document.getElementById("watchlistNext");
+    let currentPage = 1;
+
+    function renderWatchlistPage() {
+        const total = rows.length;
+        const size = Number(pageSize.value);
+        const pageCount = Math.max(1, Math.ceil(total / size));
+        currentPage = Math.min(currentPage, pageCount);
+
+        const startIndex = (currentPage - 1) * size;
+        const endIndex = Math.min(startIndex + size, total);
+
+        rows.forEach((row, index) => {
+            row.hidden = index < startIndex || index >= endIndex;
+        });
+
+        range.textContent = total
+            ? `${startIndex + 1}â€“${endIndex} of ${total}`
+            : "0â€“0 of 0";
+        previous.disabled = currentPage <= 1;
+        next.disabled = currentPage >= pageCount;
+    }
+
+    pageSize.addEventListener("change", () => {
+        currentPage = 1;
+        renderWatchlistPage();
+    });
+    previous.addEventListener("click", () => {
+        currentPage -= 1;
+        renderWatchlistPage();
+    });
+    next.addEventListener("click", () => {
+        currentPage += 1;
+        renderWatchlistPage();
+    });
+
+    renderWatchlistPage();
+})();
+
+async function evaluateWatchlistEntries() {
+
+    const button = document.getElementById("evaluateEntriesBtn");
+    const processing = document.getElementById("entryProcessing");
+    const results = document.getElementById("entryResults");
+    const content = document.getElementById("entryResultsContent");
+
+    if (button.disabled) return;
+
+    button.disabled = true;
+    processing.textContent = "Evaluating watchlist stocks...";
+    results.style.display = "block";
+    content.textContent = "Please wait...";
+
+    try {
+
+        const response = await fetch("/api/watchlist/evaluate-entries", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            }
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.detail || "Entry evaluation failed.");
+        }
+
+        content.replaceChildren();
+
+        if (Array.isArray(data.results) && data.results.length > 0) {
+            const table = document.createElement("table");
+            const thead = document.createElement("thead");
+            const headerRow = document.createElement("tr");
+
+            [
+                "Symbol",
+                "Planned Entry",
+                "Current LTP",
+                "Entry Range",
+                "Validation Outcome",
+                "Final Status",
+                "Reason"
+            ]
+                .forEach(label => {
+                    const cell = document.createElement("th");
+                    cell.textContent = label;
+                    headerRow.appendChild(cell);
+                });
+
+            thead.appendChild(headerRow);
+            table.appendChild(thead);
+
+            const tbody = document.createElement("tbody");
+            data.results.forEach(item => {
+                const row = document.createElement("tr");
+                const entryRange = item.entry_range
+                    ? `${item.entry_range.minimum} â€“ ${item.entry_range.maximum}`
+                    : "â€”";
+                const validationChecks = Object.entries(item.validations || {});
+                const validationCounts = validationChecks.reduce(
+                    (counts, [, check]) => {
+                        const state = check && check.status;
+                        if (state === "PASSED") counts.passed += 1;
+                        else if (state === "FAILED") counts.failed += 1;
+                        else counts.notChecked += 1;
+                        return counts;
+                    },
+                    { passed: 0, failed: 0, notChecked: 0 }
+                );
+                [
+                    item.symbol,
+                    item.planned_entry,
+                    item.ltp,
+                    entryRange
+                ].forEach(value => {
+                    const cell = document.createElement("td");
+                    cell.textContent = value == null ? "â€”" : String(value);
+                    row.appendChild(cell);
+                });
+
+                const validationCell = document.createElement("td");
+                const validationSummary = document.createElement("span");
+                validationSummary.textContent =
+                    `${validationCounts.passed} passed, ` +
+                    `${validationCounts.failed} failed, ` +
+                    `${validationCounts.notChecked} not checked`;
+                validationCell.appendChild(validationSummary);
+
+                if (validationChecks.length) {
+                    const details = document.createElement("details");
+                    const summary = document.createElement("summary");
+                    summary.textContent = "Checks";
+                    details.appendChild(summary);
+
+                    const list = document.createElement("ul");
+                    validationChecks.forEach(([name, check]) => {
+                        const entry = document.createElement("li");
+                        const state = check && check.status
+                            ? check.status
+                            : "NOT_CHECKED";
+                        const reason = check && check.reason
+                            ? ` â€” ${check.reason}`
+                            : "";
+                        entry.textContent = `${name}: ${state}${reason}`;
+                        list.appendChild(entry);
+                    });
+                    details.appendChild(list);
+                    validationCell.appendChild(details);
+                }
+                row.appendChild(validationCell);
+
+                [item.status, item.reason].forEach(value => {
+                    const cell = document.createElement("td");
+                    cell.textContent = value == null ? "â€”" : String(value);
+                    row.appendChild(cell);
+                });
+                tbody.appendChild(row);
+            });
+
+            table.appendChild(tbody);
+            content.appendChild(table);
+        } else {
+            content.textContent = data.message || "No stocks were evaluated.";
+        }
+
+        processing.textContent = data.success
+            ? "Evaluation completed."
+            : (data.message || "Evaluation did not run.");
+
+    } catch (error) {
+
+        content.textContent = error.message;
+        processing.textContent = "Evaluation failed.";
+
+    } finally {
+
+        button.disabled = false;
+
+    }
+}
+</script>
+
+{% endblock %}

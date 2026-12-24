@@ -1,1 +1,26 @@
-{% extends "base.html" %}{% block content %}<section class="kpis"><div class="panel"><small>Total Capital</small><h2>—</h2></div><div class="panel"><small>Swing Capital Used</small><h2>—</h2></div><div class="panel"><small>Swing Capital Available</small><h2>—</h2></div><div class="panel"><small>Active Trades</small><h2>—</h2></div><div class="panel"><small>Wins / Losses</small><h2>— / —</h2></div><div class="panel"><small>Total PnL</small><h2>—</h2></div></section><section class="panel"><div class="tabs"><a href="#watchlist">📋 Watchlist</a><a href="#history">📜 History</a></div><div id="watchlist"><h2>Watchlist</h2><p class="note">Search, refresh and watchlist table are retained as a web-screen area. Existing repository integration is pending.</p><div class="tablewrap"><table><thead><tr><th>Symbol</th><th>Exchange</th><th>Instrument</th><th>Last Price</th><th>Action</th></tr></thead><tbody><tr><td colspan="5" class="empty">No watchlist data loaded yet.</td></tr></tbody></table></div></div><div id="history"><h2>Trade History</h2><div class="tablewrap"><table><thead><tr><th>Trade</th><th>Symbol</th><th>Entry</th><th>Exit</th><th>Qty</th><th>PnL</th><th>Status</th></tr></thead><tbody><tr><td colspan="7" class="empty">No trade history data loaded yet.</td></tr></tbody></table></div></div></section><p class="note">Manual run, refresh and LIVE/PAPER mode controls from the desktop dashboard are intentionally not active in this migration build.</p>{% endblock %}
+{% extends "base.html" %}
+
+{% block content %}
+<section class="kpis">
+    <div class="panel"><small>Watchlist (non-ARCHIVED)</small><h2>{{ watchlist_count }}</h2></div>
+    <div class="panel"><small>READY trades</small><h2>{{ trade_counts.READY }}</h2></div>
+    <div class="panel"><small>OPEN trades</small><h2>{{ trade_counts.OPEN }}</h2></div>
+    <div class="panel"><small>PARTIAL trades</small><h2>{{ trade_counts.PARTIAL }}</h2></div>
+</section>
+
+<section class="panel">
+    <h2>System Status</h2>
+    <p>Application: available</p>
+    <p>Legacy full scheduler: {{ scheduler_state }}</p>
+    <p>Watchlist entry evaluation: operator initiated, PAPER only</p>
+    <p>Trade Monitor: monitor-only controls are not implemented yet</p>
+</section>
+
+<section class="panel">
+    <h2>Capital Overview</h2>
+    <p>Total capital: {{ money(settings.total_capital) }}</p>
+    <p>Maximum swing capital: {{ money(settings.max_swing_capital) }}</p>
+    <p>Available swing capital: {{ money(settings.available_swing_capital) }}</p>
+    <p>Used swing capital: {{ money(used_capital) }}</p>
+</section>
+{% endblock %}

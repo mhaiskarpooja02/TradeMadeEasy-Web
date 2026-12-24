@@ -48,6 +48,10 @@
             margin-bottom: 12px;
         }
 
+        .nav-primary {
+            margin-bottom: 12px;
+        }
+
         .nav-group summary {
             padding: 10px;
             color: #91a2bb;
@@ -93,6 +97,35 @@
             background: #315b91;
             color: #fff;
             font-weight: 600;
+        }
+
+        .nav-submenu {
+            margin: 3px 0;
+        }
+
+        .nav-submenu > summary {
+            cursor: pointer;
+            list-style: none;
+        }
+
+        .nav-submenu > summary::-webkit-details-marker {
+            display: none;
+        }
+
+        .nav-parent::after {
+            content: "+";
+            margin-left: auto;
+            font-size: 17px;
+        }
+
+        .nav-submenu[open] > .nav-parent::after {
+            content: "−";
+        }
+
+        .nav-submenu-items {
+            margin-left: 12px;
+            padding-left: 8px;
+            border-left: 1px solid #40516a;
         }
 
         .nav-icon {
@@ -192,6 +225,16 @@
             display: none;
         }
 
+        .app-shell.collapsed .nav-parent::after {
+            display: none;
+        }
+
+        .app-shell.collapsed .nav-submenu-items {
+            margin-left: 0;
+            padding-left: 0;
+            border-left: 0;
+        }
+
         .app-shell.collapsed .nav-link {
             justify-content: center;
             padding: 12px 5px;
@@ -271,6 +314,40 @@
 
         <nav class="sidebar-nav">
             {% for group in nav_groups %}
+            {% if group.get("kind") == "primary" %}
+            <div class="nav-primary">
+                {% for item in group["items"] %}
+                    {% if item.get("items") %}
+                    <details class="nav-submenu" {% if active in item["keys"] %}open{% endif %}>
+                        <summary
+                            class="nav-link nav-parent {% if active in item['keys'] %}active{% endif %}"
+                            title="{{ item.label }}"
+                        >
+                            <span class="nav-icon">{{ item.icon }}</span>
+                            <span class="nav-label">{{ item.label }}</span>
+                        </summary>
+                        <div class="nav-submenu-items">
+                            {% for child in item["items"] %}
+                            <a href="{{ child.url }}"
+                               class="nav-link {% if active == child.key %}active{% endif %}"
+                               title="{{ child.label }}">
+                                <span class="nav-icon">{{ child.icon }}</span>
+                                <span class="nav-label">{{ child.label }}</span>
+                            </a>
+                            {% endfor %}
+                        </div>
+                    </details>
+                    {% else %}
+                    <a href="{{ item.url }}"
+                       class="nav-link {% if active == item.key %}active{% endif %}"
+                       title="{{ item.label }}">
+                        <span class="nav-icon">{{ item.icon }}</span>
+                        <span class="nav-label">{{ item.label }}</span>
+                    </a>
+                    {% endif %}
+                {% endfor %}
+            </div>
+            {% else %}
             <details class="nav-group"
                      {% if active in group["keys"] %}open{% endif %}>
                 <summary>{{ group.label }}</summary>
@@ -284,6 +361,7 @@
                 </a>
                 {% endfor %}
             </details>
+            {% endif %}
             {% endfor %}
         </nav>
 

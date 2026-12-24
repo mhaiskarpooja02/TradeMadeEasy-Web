@@ -161,6 +161,14 @@ class DecisionRunner:
 
     def run(self):
         today = date.today().isoformat()
+        counts = {
+            "processed": 0,
+            "approved": 0,
+            "held": 0,
+            "rejected": 0,
+            "failed": 0,
+        }
+        errors = []
 
         logger.info(
             "DecisionRunner started | date=%s | time=%s",
@@ -177,11 +185,12 @@ class DecisionRunner:
             if not plans:
                 logger.info("No PLANNED or HOLD plans found")
                 self._generate_reports(today)
-                return
+                return {"status": "COMPLETED", **counts, "errors": errors}
 
             for row in plans:
                 plan = dict(row)
                 symbol = plan.get("symbol", "")
+                counts["processed"] += 1
 
                 try:
                     result = self.engine.evaluate(plan)
@@ -196,6 +205,7 @@ class DecisionRunner:
                         )
 
                         if success:
+                            counts["approved"] += 1
                             self.swing_plan_repo.mark_decision(
                                 plan["id"],
                                 PlanStatus.APPROVED,
@@ -214,6 +224,7 @@ class DecisionRunner:
                             )
 
                         else:
+                            counts["held"] += 1
                             self.swing_plan_repo.mark_decision(
                                 plan["id"],
                                 PlanStatus.HOLD,
@@ -232,6 +243,7 @@ class DecisionRunner:
                             )
 
                     elif decision == PlanStatus.HOLD:
+                        counts["held"] += 1
                         self.swing_plan_repo.mark_decision(
                             plan["id"],
                             PlanStatus.HOLD,
@@ -257,6 +269,7 @@ class DecisionRunner:
                             strategy == "Upper Band Expansion"
                             or protected
                         ):
+                            counts["held"] += 1
                             self.swing_plan_repo.mark_decision(
                                 plan["id"],
                                 PlanStatus.HOLD,
@@ -274,6 +287,7 @@ class DecisionRunner:
                             )
 
                         else:
+                            counts["rejected"] += 1
                             self.swing_plan_repo.mark_decision(
                                 plan["id"],
                                 PlanStatus.REJECTED,
@@ -292,6 +306,7 @@ class DecisionRunner:
                             )
 
                     else:
+                        counts["held"] += 1
                         self.swing_plan_repo.mark_decision(
                             plan["id"],
                             PlanStatus.HOLD,
@@ -304,6 +319,8 @@ class DecisionRunner:
                         )
 
                 except Exception as exc:
+                    counts["failed"] += 1
+                    errors.append({"symbol": symbol, "error": str(exc)})
                     logger.exception(
                         "Decision failed for %s",
                         symbol,
@@ -326,6 +343,11 @@ class DecisionRunner:
             self._generate_reports(today)
 
             logger.info("DecisionRunner completed")
+            return {
+                "status": "PARTIAL" if counts["failed"] else "COMPLETED",
+                **counts,
+                "errors": errors,
+            }
 
         finally:
             self.close()

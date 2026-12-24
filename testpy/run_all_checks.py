@@ -43,8 +43,13 @@ def test_market_data_provider():
     provider = NSEQuoteProvider()
 
     fake_quote = {
-        "symbol": "RELIANCE",
-        "ltp": 1450.50,
+        "equityResponse": [{
+            "metaData": {
+                "symbol": "RELIANCE",
+                "closePrice": 1449.0,
+            },
+            "orderBook": {"lastPrice": 1450.50},
+        }],
         "lastUpdateTime": "2026-12-23 10:30:00",
     }
 
@@ -62,6 +67,7 @@ def test_market_data_provider():
 
     assert result["ltp"] == 1450.50
     assert result["symbol"] == "RELIANCE"
+    assert result["response_symbol"] == "RELIANCE"
     assert result["source"] == "NIFTYTERMINAL_NSE"
     assert result["retrieved_at"]
     assert result["exchange_timestamp"] == "2026-12-23 10:30:00"
@@ -86,6 +92,66 @@ def test_market_data_provider():
     print("Quote source and timestamp: OK")
     print("Exchange validation: OK")
     print("Empty symbol validation: OK")
+
+
+def test_nse_quote_symbol_validation():
+    from unittest.mock import patch
+    from providers.nse_quote_provider import NSEQuoteProvider
+
+    provider = NSEQuoteProvider()
+
+    # Database equity symbols normalize to the plain NSE trading symbol.
+    with patch.object(
+        NSEQuoteProvider,
+        "_fetch_quote",
+        return_value={
+            "equityResponse": [{
+                "metaData": {"symbol": "RELIANCE", "closePrice": 1449.0},
+                "orderBook": {"lastPrice": 1450.50},
+            }],
+        },
+    ) as fetch_quote:
+        result = provider.get_ltp("NSE", "RELIANCE-EQ")
+
+    assert result["ltp"] == 1450.50
+    assert result["symbol"] == "RELIANCE-EQ"
+    fetch_quote.assert_called_once_with("RELIANCE")
+
+    invalid_quotes = (
+        {"metaData": {"symbol": "TCS"}},
+        {"metaData": {}},
+        {"metaData": {"symbol": ""}},
+        {"metaData": {"symbol": "UNKNOWN"}},
+    )
+
+    for invalid_quote in invalid_quotes:
+        with patch.object(
+            NSEQuoteProvider,
+            "_fetch_quote",
+            return_value={
+                "equityResponse": [{
+                    "metaData": invalid_quote["metaData"],
+                    "orderBook": {"lastPrice": 1450.50},
+                }],
+            },
+        ):
+            try:
+                provider.get_ltp("NSE", "RELIANCE")
+                raise AssertionError(
+                    "Invalid response symbol was accepted: "
+                    f"{invalid_quote['metaData'].get('symbol')!r}"
+                )
+            except RuntimeError as exc:
+                expected_error = (
+                    "NSE quote response has no explicit upstream symbol."
+                    if "symbol" not in invalid_quote["metaData"]
+                    else "Quote symbol mismatch"
+                )
+                assert expected_error in str(exc)
+                if invalid_quote["metaData"].get("symbol") == "TCS":
+                    assert exc.requested_symbol == "RELIANCE"
+                    assert exc.response_symbol == "TCS"
+
 
 def test_trade_repository():
     from repositories.trade_repository import TradeRepository
@@ -2037,6 +2103,7 @@ def main():
 
     check("NSE candle normalization",test_nse_candle_normalization)
     check("Market data provider", test_market_data_provider)
+    check("NSE quote symbol validation", test_nse_quote_symbol_validation)
     check("Trade repository methods", test_trade_repository)
     check("Trade repository ATR persistence", test_trade_repository_atr_persistence)
     check("Morning confirmation", test_morning_confirmation)
@@ -2046,9 +2113,78 @@ def main():
     check("Angel One symbol resolver", test_symbol_resolver)
     check("Swing plan repository", test_swing_plan_repository)
     check("Daily scanner integration", test_daily_scanner_batch)
+    check(
+        "Daily scanner Watchlist status exclusions",
+        test_daily_scanner_watchlist_status_exclusions,
+    )
+    check(
+        "Manual Stage 1 scan and decisions",
+        test_manual_stage_one_scan_decision_orchestration,
+    )
+    check(
+        "Manual Stage 1 decision-only retry",
+        test_manual_stage_one_decision_retry,
+    )
+    check(
+        "Manual Stage 1 scan failure gate and duplicate clicks",
+        test_manual_stage_one_failure_and_duplicate_clicks,
+    )
+    check(
+        "Manual Stage 1 legacy scan status compatibility",
+        test_manual_stage_one_legacy_status_compatibility,
+    )
+    check(
+        "Manual Stage 1 thread launch failures",
+        test_manual_stage_one_thread_launch_failures,
+    )
+    check(
+        "Separate workflow pages and navigation",
+        test_workflow_pages_navigation_and_backend_reuse,
+    )
+    check(
+        "Dashboard repository counts",
+        test_dashboard_uses_repository_counts,
+    )
     check("Entry executor", test_entry_executor)
+    check("Watchlist entry evaluation", test_watchlist_entry_evaluation)
+    check(
+        "Watchlist PAPER entry recovery",
+        test_watchlist_paper_entry_recovery
+    )
+    check(
+        "Watchlist recovery after trade accounting",
+        test_watchlist_recovery_after_trade_accounting
+    )
+    check(
+        "Watchlist recovery after capital accounting",
+        test_watchlist_recovery_after_capital_accounting
+    )
+    check(
+        "Duplicate PAPER entry fill SQLite",
+        test_duplicate_paper_entry_fill_sqlite
+    )
     check("Order reconciler", test_order_reconciler)
     check("Exit order reconciliation SQLite",test_exit_order_reconciliation_sqlite)
+    check(
+        "PAPER full exit recovery after trade accounting",
+        test_paper_full_exit_recovery_after_trade_accounting,
+    )
+    check(
+        "PAPER full exit recovery after capital accounting",
+        test_paper_full_exit_recovery_after_capital_accounting,
+    )
+    check(
+        "PAPER exit recovery manual review",
+        test_paper_exit_recovery_manual_review,
+    )
+    check(
+        "PAPER orphan exit permits valid pending reconciliation",
+        test_paper_orphan_exit_allows_valid_order_reconciliation,
+    )
+    check(
+        "PAPER orphan exit blocks creation until resolved",
+        test_paper_orphan_exit_blocks_creation_until_resolved,
+    )
     check("SQLite entry fill update", test_apply_entry_fill_sqlite)
     check("Angel One order status provider", test_angel_order_status_provider)
     check("Trade monitor", test_trade_monitor)
@@ -2551,6 +2687,494 @@ def test_daily_scanner_batch():
     print("Daily scanner integration: OK")
     print("Scanner swing-plan persistence with ATR: OK")
 
+
+def test_daily_scanner_watchlist_status_exclusions():
+    from core.daily_scanner import DailyScanner
+
+    stock_rows = [
+        {"symbol": f"S{index:03d}-EQ"}
+        for index in range(105)
+    ]
+
+    class FakeStockRepository:
+        def get_active_symbols(self):
+            return list(stock_rows)
+
+    class FakeWatchlistRepository:
+        def fetch_all(self):
+            return [
+                {"symbol": "S000-EQ", "status": "WATCH"},
+                {"symbol": "S001-EQ", "status": "TRIGGERED"},
+                {"symbol": "S002-EQ", "status": "ARCHIVED"},
+            ]
+
+    class FakeTradeRepository:
+        def fetch_active_trades(self):
+            return [{"symbol": "S003-EQ", "status": "OPEN"}]
+
+    class FakePlanRepository:
+        pass
+
+    scanner = DailyScanner(
+        stock_repo=FakeStockRepository(),
+        watchlist_repo=FakeWatchlistRepository(),
+        trade_repo=FakeTradeRepository(),
+        plan_repo=FakePlanRepository(),
+    )
+
+    first_hundred = scanner._read_scan_universe()
+    watchlist_symbols, active_trade_symbols = scanner._read_exclusions()
+    eligible, _, _ = scanner._filter_stocks(
+        first_hundred,
+        watchlist_symbols,
+        active_trade_symbols,
+    )
+    eligible_symbols = {item["symbol"] for item in eligible}
+
+    assert len(first_hundred) == 100
+    assert first_hundred == stock_rows[:100]
+    assert "S000-EQ" not in eligible_symbols
+    assert "S001-EQ" not in eligible_symbols
+    assert "S003-EQ" not in eligible_symbols
+    assert "S002-EQ" in eligible_symbols
+    assert "S100-EQ" not in eligible_symbols
+
+
+def _stage_one_test_repo(db_path):
+    from repositories.workflow_run_repository import WorkflowRunRepository
+
+    sqlite3.connect(db_path).close()
+    return WorkflowRunRepository(db_path=db_path)
+
+
+def test_manual_stage_one_scan_decision_orchestration():
+    from unittest.mock import patch
+    from web.scan_control import WebScanController
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "algo.db"
+        repo = _stage_one_test_repo(db_path)
+        calls = {"scan": 0, "decision": 0}
+
+        class ImmediateThread:
+            def __init__(self, target, args, **kwargs):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                self.target(*self.args)
+
+        class FakeScanner:
+            def run(self, progress_callback=None):
+                calls["scan"] += 1
+                if progress_callback:
+                    progress_callback({"processed": 1, "total": 1})
+                return {
+                    "status": "COMPLETED",
+                    "scan_status": "COMPLETED",
+                    "total_symbols": 1,
+                    "eligible_symbols": 1,
+                    "scanned": 1,
+                    "failed": 0,
+                    "results": [{"symbol": "TEST-EQ", "entry": 100}],
+                }
+
+        class FakeDecisionRunner:
+            def run(self):
+                calls["decision"] += 1
+                return {
+                    "status": "COMPLETED",
+                    "processed": 1,
+                    "approved": 1,
+                    "held": 0,
+                    "rejected": 0,
+                    "failed": 0,
+                }
+
+        controller = WebScanController(
+            run_repo=repo,
+            scanner_factory=FakeScanner,
+            decision_runner_factory=FakeDecisionRunner,
+            thread_factory=ImmediateThread,
+        )
+
+        with patch("core.entry_executor.EntryExecutor.execute") as execute:
+            first = controller.start()
+            second = controller.start()
+        execute.assert_not_called()
+        first_run_id = first["run_id"]
+        assert first["status"] == "COMPLETED"
+        assert first["scan_status"] == "COMPLETED"
+        assert first["operation_status"] == "COMPLETED"
+        assert first["decision_status"] == "COMPLETED"
+        assert first["scan_started_at"]
+        assert first["scan_completed_at"]
+        assert first["decision_started_at"]
+        assert first["decision_completed_at"]
+        assert first["results"] == [{"symbol": "TEST-EQ", "entry": 100}]
+        assert first["decision_summary"]["approved"] == 1
+
+        assert second["status"] == "COMPLETED"
+        assert second["run_id"] != first_run_id
+        assert calls == {"scan": 2, "decision": 2}
+
+        connection = sqlite3.connect(db_path)
+        try:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM tradefriend_workflow_runs"
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        assert count == 2
+
+
+def test_manual_stage_one_decision_retry():
+    from web.scan_control import WebScanController
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "algo.db"
+        repo = _stage_one_test_repo(db_path)
+        calls = {"scan": 0, "decision": 0}
+
+        class ImmediateThread:
+            def __init__(self, target, args, **kwargs):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                self.target(*self.args)
+
+        class FakeScanner:
+            def run(self, progress_callback=None):
+                calls["scan"] += 1
+                return {
+                    "status": "COMPLETED",
+                    "scan_status": "COMPLETED",
+                    "scanned": 2,
+                    "failed": 0,
+                    "results": [{"symbol": "TEST-EQ"}],
+                }
+
+        class FlakyDecisionRunner:
+            def run(self):
+                calls["decision"] += 1
+                if calls["decision"] == 1:
+                    raise RuntimeError("Injected decision failure")
+                return {"status": "COMPLETED", "approved": 1, "failed": 0}
+
+        controller = WebScanController(
+            run_repo=repo,
+            scanner_factory=FakeScanner,
+            decision_runner_factory=FlakyDecisionRunner,
+            thread_factory=ImmediateThread,
+        )
+        failed_run = controller.start()
+
+        assert failed_run["status"] == "COMPLETED"
+        assert failed_run["scan_status"] == "COMPLETED"
+        assert failed_run["operation_status"] == "DECISION_FAILED"
+        assert failed_run["decision_status"] == "FAILED"
+        assert "Injected decision failure" in failed_run["errors"]["decision"]
+        assert failed_run["results"] == [{"symbol": "TEST-EQ"}]
+
+        restored = WebScanController(
+            run_repo=repo,
+            scanner_factory=FakeScanner,
+            decision_runner_factory=FlakyDecisionRunner,
+            thread_factory=ImmediateThread,
+        )
+        assert restored.status()["run_id"] == failed_run["run_id"]
+        assert restored.status()["scan_status"] == "COMPLETED"
+
+        retried = restored.retry_decisions()
+        assert retried["status"] == "COMPLETED"
+        assert retried["scan_status"] == "COMPLETED"
+        assert retried["operation_status"] == "COMPLETED"
+        assert retried["decision_status"] == "COMPLETED"
+        assert retried["results"] == [{"symbol": "TEST-EQ"}]
+        assert calls == {"scan": 1, "decision": 2}
+
+
+def test_manual_stage_one_failure_and_duplicate_clicks():
+    from web.scan_control import WebScanController
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "algo.db"
+        repo = _stage_one_test_repo(db_path)
+        calls = {"scan": 0, "decision": 0}
+
+        class DeferredThread:
+            created = []
+
+            def __init__(self, target, args, **kwargs):
+                self.target = target
+                self.args = args
+                self.started = False
+                self.created.append(self)
+
+            def start(self):
+                self.started = True
+
+            def run_target(self):
+                self.target(*self.args)
+
+        class PartialScanner:
+            def run(self, progress_callback=None):
+                calls["scan"] += 1
+                return {
+                    "status": "PARTIAL",
+                    "scan_status": "PARTIAL",
+                    "scanned": 1,
+                    "failed": 1,
+                    "results": [{"symbol": "GOOD-EQ"}],
+                    "failed_symbols": [{"symbol": "BAD-EQ", "error": "offline"}],
+                }
+
+        class MustNotRunDecisionRunner:
+            def run(self):
+                calls["decision"] += 1
+                raise AssertionError("DecisionRunner must not run after partial scan")
+
+        controller = WebScanController(
+            run_repo=repo,
+            scanner_factory=PartialScanner,
+            decision_runner_factory=MustNotRunDecisionRunner,
+            thread_factory=DeferredThread,
+        )
+        first = controller.start()
+        second = controller.start()
+        assert first["status"] == "RUNNING"
+        assert second["status"] == "RUNNING"
+        assert len(DeferredThread.created) == 1
+
+        DeferredThread.created[0].run_target()
+        final = controller.status()
+        assert final["status"] == "PARTIAL"
+        assert final["status"] == final["scan_status"]
+        assert final["scan_status"] == "PARTIAL"
+        assert final["operation_status"] == "SCAN_PARTIAL"
+        assert final["decision_status"] == "NOT_STARTED"
+        assert final["results"] == [{"symbol": "GOOD-EQ"}]
+        assert calls == {"scan": 1, "decision": 0}
+
+
+def test_manual_stage_one_legacy_status_compatibility():
+    from web.scan_control import WebScanController
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "algo.db"
+        repo = _stage_one_test_repo(db_path)
+        controller_ref = {}
+        observed = {}
+
+        class ImmediateThread:
+            def __init__(self, target, args, **kwargs):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                self.target(*self.args)
+
+        class FakeScanner:
+            def run(self, progress_callback=None):
+                return {"status": "COMPLETED", "scan_status": "COMPLETED"}
+
+        class InspectingDecisionRunner:
+            def run(self):
+                state = controller_ref["controller"].status()
+                observed.update({
+                    "status": state["status"],
+                    "scan_status": state["scan_status"],
+                    "operation_status": state["operation_status"],
+                })
+                return {"status": "COMPLETED"}
+
+        controller = WebScanController(
+            run_repo=repo,
+            scanner_factory=FakeScanner,
+            decision_runner_factory=InspectingDecisionRunner,
+            thread_factory=ImmediateThread,
+        )
+        controller_ref["controller"] = controller
+
+        result = controller.start()
+        assert observed == {
+            "status": "COMPLETED",
+            "scan_status": "COMPLETED",
+            "operation_status": "RUNNING",
+        }
+        assert result["status"] == "COMPLETED"
+        assert result["scan_status"] == "COMPLETED"
+        assert result["operation_status"] == "COMPLETED"
+
+
+def test_manual_stage_one_thread_launch_failures():
+    from web.scan_control import WebScanController
+
+    class ConstructorFailure:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("Injected thread construction failure")
+
+    class StartFailure:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("Injected thread start failure")
+
+    for factory in (ConstructorFailure, StartFailure):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "algo.db"
+            repo = _stage_one_test_repo(db_path)
+
+            class MustNotRunScanner:
+                def run(self, progress_callback=None):
+                    raise AssertionError("Scanner should not start")
+
+            controller = WebScanController(
+                run_repo=repo,
+                scanner_factory=MustNotRunScanner,
+                decision_runner_factory=lambda: None,
+                thread_factory=factory,
+            )
+            state = controller.start()
+
+            assert state["status"] == "FAILED"
+            assert state["scan_status"] == "FAILED"
+            assert state["operation_status"] == "FAILED"
+            assert state["decision_status"] == "NOT_STARTED"
+            assert "Injected thread" in state["errors"]["scan"]
+            assert state["completed_at"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "algo.db"
+        repo = _stage_one_test_repo(db_path)
+        scanner_calls = {"count": 0}
+
+        class ImmediateThread:
+            def __init__(self, target, args, **kwargs):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                self.target(*self.args)
+
+        class CompletedScanner:
+            def run(self, progress_callback=None):
+                scanner_calls["count"] += 1
+                return {"status": "COMPLETED", "scan_status": "COMPLETED"}
+
+        class FailedDecisionRunner:
+            def run(self):
+                raise RuntimeError("Injected decision failure")
+
+        controller = WebScanController(
+            run_repo=repo,
+            scanner_factory=CompletedScanner,
+            decision_runner_factory=FailedDecisionRunner,
+            thread_factory=ImmediateThread,
+        )
+        controller.start()
+        controller._thread_factory = ConstructorFailure
+        state = controller.retry_decisions()
+
+        assert state["status"] == "COMPLETED"
+        assert state["scan_status"] == "COMPLETED"
+        assert state["operation_status"] == "DECISION_FAILED"
+        assert state["decision_status"] == "FAILED"
+        assert "Injected thread construction failure" in state["errors"]["decision"]
+        assert scanner_calls["count"] == 1
+
+
+def test_workflow_pages_navigation_and_backend_reuse():
+    from web.main import NAV_GROUPS, app
+
+    primary = next(group for group in NAV_GROUPS if group.get("kind") == "primary")
+    top_items = primary["items"]
+    operation = next(item for item in top_items if item["key"] == "operation")
+    assert [item["label"] for item in top_items] == [
+        "Dashboard", "Operation", "Trade History", "Order History"
+    ]
+    assert [item["label"] for item in operation["items"]] == [
+        "Scanner", "Watchlist & Entry Evaluation", "Trade Monitor"
+    ]
+    assert operation["keys"] == ["scanner", "watchlist-entry", "trade-monitor"]
+
+    route_paths = {getattr(route, "path", None) for route in app.routes}
+    assert {
+        "/", "/dashboard", "/scanner", "/watchlist-entry",
+        "/trade-monitor", "/trade-history", "/order-history",
+        "/scheduler", "/api/scan/start", "/api/scan/status",
+        "/api/scan/retry-decisions", "/api/watchlist/evaluate-entries",
+    } <= route_paths
+
+    templates = ROOT / "web" / "templates"
+    dashboard = (templates / "dashboard.html").read_text(encoding="utf-8")
+    scanner = (templates / "scanner.html").read_text(encoding="utf-8")
+    watchlist = (templates / "watchlist_entry.html").read_text(encoding="utf-8")
+    monitor = (templates / "trade_monitor.html").read_text(encoding="utf-8")
+
+    assert "{{ watchlist_count }}" in dashboard
+    assert "{{ trade_counts.READY }}" in dashboard
+    assert "{{ trade_counts.OPEN }}" in dashboard
+    assert "{{ trade_counts.PARTIAL }}" in dashboard
+    assert "Wins / Losses" not in dashboard
+    assert "Realized PnL" not in dashboard
+    assert "Workflow" not in dashboard
+    assert "evaluateWatchlistEntries" not in dashboard
+    assert "/api/scan/start" in scanner
+    assert "/api/scan/status" in scanner
+    assert "/api/scan/retry-decisions" in scanner
+    assert 'data.operation_status === "RUNNING"' in scanner
+    assert "/api/watchlist/evaluate-entries" in watchlist
+    assert "watchlistPageSize" in watchlist
+    assert "item.validations" in watchlist
+    assert "Start Trade Monitor" in monitor and "Stop Trade Monitor" in monitor
+    assert "disabled" in monitor
+    assert "not implemented yet" in monitor
+
+
+def test_dashboard_uses_repository_counts():
+    import asyncio
+    from unittest.mock import patch
+    from web import main as web_main
+
+    class FakeWatchlistRepository:
+        def fetch_all(self):
+            return [
+                {"symbol": "AAA", "status": "WATCH"},
+                {"symbol": "BBB", "status": "ARCHIVED"},
+                {"symbol": "CCC", "status": "WAITING"},
+            ]
+
+        def close(self):
+            pass
+
+    db_one_results = iter([
+        {"total_capital": 1000, "max_swing_capital": 500,
+         "available_swing_capital": 350},
+        {"total_pnl": 12, "wins": 2, "losses": 1},
+    ])
+
+    def fake_render(request, template, key, title, description, **data):
+        return {"template": template, "data": data}
+
+    with patch.object(web_main, "db_one", side_effect=lambda *args: next(db_one_results)), \
+         patch.object(web_main, "db_rows", return_value=[
+             {"status": "READY", "total": 3},
+             {"status": "OPEN", "total": 2},
+             {"status": "PARTIAL", "total": 1},
+         ]), \
+         patch.object(web_main, "WatchlistRepository", return_value=FakeWatchlistRepository()), \
+         patch.object(web_main, "render", side_effect=fake_render), \
+         patch.object(web_main.scheduler_controller, "status", return_value={"state": "STOPPED"}):
+        result = asyncio.run(web_main.dashboard(None))
+
+    data = result["data"]
+    assert data["watchlist_count"] == 2
+    assert data["trade_counts"] == {"READY": 3, "OPEN": 2, "PARTIAL": 1}
+
+
 def test_entry_executor():
     from copy import deepcopy
     from core.entry_executor import EntryExecutor
@@ -2624,7 +3248,7 @@ def test_entry_executor():
     executor = EntryExecutor(trade_repo, order_repo)
 
     # Successful PAPER entry
-    result = executor.execute(101)
+    result = executor.execute(101, paper_fill_price=250)
 
     assert result["success"] is True
     assert result["order_mode"] == "PAPER"
@@ -2654,6 +3278,749 @@ def test_entry_executor():
     print("Unknown trade rejection: OK")
     print("Existing pending order protection: OK")
 
+
+
+def test_watchlist_entry_evaluation():
+    from copy import deepcopy
+    from unittest.mock import patch
+    from datetime import date, timedelta
+
+    from core.watchlist_entry_service import WatchlistEntryService
+
+    class FakeWatchlistRepository:
+        def __init__(self, items):
+            self.items = deepcopy(items)
+
+        def fetch_all(self):
+            return deepcopy(self.items)
+
+    class FakeSwingPlanRepository:
+        def __init__(self, status="APPROVED", expiry_date=None,
+                     exists=True, latest_plan_id=501):
+            self.status = status
+            self.expiry_date = expiry_date
+            self.exists = exists
+            self.latest_plan_id = latest_plan_id
+
+        def get_valid_approved_plan_ids(self, today):
+            if (
+                self.exists
+                and self.status == "APPROVED"
+                and (
+                    self.expiry_date is None
+                    or self.expiry_date >= today
+                )
+            ):
+                return [501]
+            return []
+
+        def fetch_by_id(self, plan_id):
+            if not self.exists or plan_id != 501:
+                return None
+            return {
+                "id": 501,
+                "symbol": "TEST-EQ",
+                "status": self.status,
+                "expiry_date": self.expiry_date,
+            }
+
+        def get_latest_approved_plan_id_by_symbol(self, symbol):
+            return self.latest_plan_id
+
+    class FakeTradeRepository:
+        def __init__(self, trades):
+            self.trades = deepcopy(trades)
+
+        def fetch_active_trades(self):
+            return deepcopy(self.trades)
+
+    class FakeQuoteProvider:
+        def __init__(self, ltp, returned_symbol="TEST"):
+            self.ltp = ltp
+            self.returned_symbol = returned_symbol
+
+        def get_ltp(self, **kwargs):
+            return {
+                "ltp": self.ltp,
+                "symbol": "TEST-EQ",
+                "response_symbol": self.returned_symbol,
+                "source": "TEST",
+            }
+
+    class FakeEntryExecutor:
+        def __init__(self, order_repo):
+            self.calls = []
+            self.order_repo = order_repo
+
+        def execute(self, trade_id, paper_fill_price=None):
+            self.calls.append((trade_id, paper_fill_price))
+            self.order_repo.orders.append({
+                "id": 701,
+                "trade_id": trade_id,
+                "leg_type": "ENTRY",
+                "broker": "PAPER",
+                "order_mode": "PAPER",
+                "qty": 5,
+                "status": "PENDING",
+                "paper_fill_qty": 5,
+                "paper_fill_price": paper_fill_price,
+            })
+            return {"success": True, "order_id": 701}
+
+    class FakeOrderRepository:
+        def __init__(self, include_pending=False):
+            self.orders = []
+            if include_pending:
+                self.orders.append({
+                    "id": 700,
+                    "trade_id": 101,
+                    "leg_type": "ENTRY",
+                    "broker": "PAPER",
+                    "order_mode": "PAPER",
+                    "qty": 5,
+                    "status": "PENDING",
+                    "paper_fill_qty": 5,
+                    "paper_fill_price": 100,
+                })
+
+        def fetch_by_trade(self, trade_id):
+            return deepcopy([
+                order for order in self.orders
+                if order["trade_id"] == trade_id
+            ])
+
+    class FakeReconciler:
+        def reconcile_order(self, order):
+            return "reconciled"
+
+    def make_service(
+        ltp,
+        trade_status="READY",
+        watchlist_status="ACTIVE",
+        include_pending=False,
+        plan_status="APPROVED",
+        expiry_date=None,
+        plan_exists=True,
+        latest_plan_id=501,
+        returned_symbol="TEST",
+    ):
+        watchlist_repo = FakeWatchlistRepository([{
+            "id": 11, "symbol": "TEST-EQ", "status": watchlist_status,
+        }])
+        trade_repo = FakeTradeRepository([{
+            "id": 101,
+            "symbol": "TEST-EQ",
+            "side": "BUY",
+            "status": trade_status,
+            "swing_plan_id": 501,
+            "planned_entry": 100,
+            "entry": 100,
+        }])
+        order_repo = FakeOrderRepository(include_pending)
+        executor = FakeEntryExecutor(order_repo)
+        service = WatchlistEntryService(
+            watchlist_repo=watchlist_repo,
+            swing_plan_repo=FakeSwingPlanRepository(
+                status=plan_status,
+                expiry_date=expiry_date,
+                exists=plan_exists,
+                latest_plan_id=latest_plan_id,
+            ),
+            trade_repo=trade_repo,
+            quote_provider=FakeQuoteProvider(ltp, returned_symbol),
+            entry_executor=executor,
+            order_repo=order_repo,
+            order_reconciler_factory=lambda status_provider: FakeReconciler(),
+        )
+        return service, watchlist_repo, executor, order_repo
+
+    with patch("config.trading_config.PAPER_TRADE", True):
+        for ltp in (100, 102):
+            service, _, executor, _ = make_service(ltp)
+            result = service.evaluate()
+            item = result["results"][0]
+            assert item["status"] == "EXECUTED"
+            assert item["validations"]["entry_range_match"]["status"] == "PASSED"
+            assert item["validations"]["quote_valid"]["status"] == "PASSED"
+            assert item["returned_quote_symbol"] == "TEST"
+            assert result["summary"]["fully_evaluated"] == 1
+            assert executor.calls == [(101, float(ltp))]
+
+        for ltp in (99.99, 102.01):
+            service, watchlist_repo, executor, _ = make_service(ltp)
+            original_items = deepcopy(watchlist_repo.items)
+            result = service.evaluate()
+            item = result["results"][0]
+            assert item["status"] == "WAITING"
+            assert item["validations"]["entry_range_match"]["status"] == "FAILED"
+            assert executor.calls == []
+            assert watchlist_repo.items == original_items
+
+        service, watchlist_repo, executor, _ = make_service(
+            99, watchlist_status="WAITING"
+        )
+        original_items = deepcopy(watchlist_repo.items)
+        result = service.evaluate()
+        assert result["results"][0]["status"] == "WAITING"
+        assert watchlist_repo.items == original_items
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(100, watchlist_status="ARCHIVED")
+        result = service.evaluate()
+        assert result["results"] == []
+        assert result["summary"]["total"] == 0
+        assert executor.calls == []
+
+        for status in ("OPEN", "PARTIAL"):
+            service, _, executor, _ = make_service(
+                100,
+                trade_status=status,
+                include_pending=False,
+            )
+            result = service.evaluate()
+            assert result["results"][0]["status"] == "ALREADY_ACTIVE"
+            assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100,
+            trade_status="ENTRY_IN_PROGRESS",
+            include_pending=True,
+        )
+        result = service.evaluate()
+        assert result["results"][0]["status"] == "EXECUTED"
+        assert result["results"][0]["recovered"] is True
+        assert executor.calls == []
+
+        expired = (date.today() - timedelta(days=1)).isoformat()
+        service, _, executor, _ = make_service(100, expiry_date=expired)
+        expired_result = service.evaluate()["results"][0]
+        assert expired_result["status"] == "SKIPPED"
+        assert expired_result["validations"]["plan_exists"]["status"] == "PASSED"
+        assert expired_result["validations"]["plan_approved"]["status"] == "PASSED"
+        assert expired_result["validations"]["plan_not_expired"]["status"] == "FAILED"
+        assert expired_result["validations"]["latest_approved_plan"]["status"] == "NOT_CHECKED"
+        assert expired_result["validations"]["quote_valid"]["status"] == "NOT_CHECKED"
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(100, plan_status="PLANNED")
+        invalid_plan = service.evaluate()["results"][0]
+        assert invalid_plan["validations"]["plan_approved"]["status"] == "FAILED"
+        assert invalid_plan["validations"]["quote_valid"]["status"] == "NOT_CHECKED"
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100, returned_symbol="OTHER"
+        )
+        mismatched_quote = service.evaluate()["results"][0]
+        assert mismatched_quote["status"] == "PROCESSING_ERROR"
+        assert mismatched_quote["validations"]["quote_valid"]["status"] == "FAILED"
+        assert mismatched_quote["validations"]["entry_range_match"]["status"] == "NOT_CHECKED"
+        assert mismatched_quote["returned_quote_symbol"] == "OTHER"
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100, returned_symbol=None
+        )
+        missing_quote_symbol = service.evaluate()["results"][0]
+        assert missing_quote_symbol["status"] == "PROCESSING_ERROR"
+        assert missing_quote_symbol["validations"]["quote_valid"]["status"] == "FAILED"
+        assert missing_quote_symbol["returned_quote_symbol"] is None
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100, trade_status="OPEN", include_pending=False
+        )
+        active = service.evaluate()["results"][0]
+        assert active["status"] == "ALREADY_ACTIVE"
+        assert active["validations"]["active_trade_detected"]["status"] == "FAILED"
+        assert active["validations"]["pending_order_detected"]["status"] == "PASSED"
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(100, include_pending=True)
+        pending = service.evaluate()["results"][0]
+        assert pending["status"] == "PENDING_RECONCILIATION"
+        assert pending["validations"]["pending_order_detected"]["status"] == "FAILED"
+        assert executor.calls == []
+
+
+def test_watchlist_paper_entry_recovery():
+    from copy import deepcopy
+    from unittest.mock import patch
+
+    from core.watchlist_entry_service import WatchlistEntryService
+
+    trade = {
+        "id": 101,
+        "symbol": "TEST-EQ",
+        "side": "BUY",
+        "status": "ENTRY_IN_PROGRESS",
+        "swing_plan_id": 501,
+        "planned_entry": 100,
+        "entry": 100,
+    }
+
+    class FakeWatchlistRepository:
+        def fetch_all(self):
+            return [{"symbol": "TEST-EQ", "status": "WATCH"}]
+
+    class FakeSwingPlanRepository:
+        def get_valid_approved_plan_ids(self, today):
+            return [501]
+
+        def get_latest_approved_plan_id_by_symbol(self, symbol):
+            return 501
+
+    class FakeTradeRepository:
+        def fetch_active_trades(self):
+            return [deepcopy(trade)]
+
+    class FakeQuoteProvider:
+        def get_ltp(self, **kwargs):
+            raise AssertionError("Recovery must use the stored PAPER fill.")
+
+    class FakeEntryExecutor:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, trade_id, paper_fill_price=None):
+            self.calls.append((trade_id, paper_fill_price))
+            raise AssertionError("Recovery must not create another order.")
+
+    class FakeOrderRepository:
+        def __init__(self):
+            self.orders = [{
+                "id": 901,
+                "trade_id": 101,
+                "leg_type": "ENTRY",
+                "broker": "PAPER",
+                "order_mode": "PAPER",
+                "qty": 5,
+                "filled_qty": 0,
+                "status": "PENDING",
+                "paper_fill_qty": 5,
+                "paper_fill_price": 100.75,
+            }]
+            self.create_calls = 0
+
+        def fetch_by_trade(self, trade_id):
+            return deepcopy([
+                order for order in self.orders
+                if order["trade_id"] == trade_id
+            ])
+
+        def create_order(self, order):
+            self.create_calls += 1
+            raise AssertionError("A recovery attempt must reuse order 901.")
+
+    class RecoveryReconciler:
+        def __init__(self):
+            self.calls = []
+
+        def reconcile_order(self, order):
+            self.calls.append(deepcopy(order))
+
+            if len(self.calls) == 1:
+                raise RuntimeError("Temporary reconciliation failure")
+
+            trade["status"] = "OPEN"
+            order_repo.orders[0]["status"] = "FILLED"
+            return "reconciled"
+
+    order_repo = FakeOrderRepository()
+    executor = FakeEntryExecutor()
+    reconciler = RecoveryReconciler()
+    service = WatchlistEntryService(
+        watchlist_repo=FakeWatchlistRepository(),
+        swing_plan_repo=FakeSwingPlanRepository(),
+        trade_repo=FakeTradeRepository(),
+        quote_provider=FakeQuoteProvider(),
+        entry_executor=executor,
+        order_repo=order_repo,
+        order_reconciler_factory=lambda status_provider: reconciler,
+    )
+
+    with patch("config.trading_config.PAPER_TRADE", True):
+        first = service.evaluate()
+        assert first["results"][0]["status"] == "PENDING_RECONCILIATION"
+
+        recovered = service.evaluate()
+        assert recovered["results"][0]["status"] == "EXECUTED"
+        assert recovered["results"][0]["recovered"] is True
+        assert recovered["results"][0]["order_id"] == 901
+        assert recovered["results"][0]["filled_qty"] == 5
+        assert recovered["results"][0]["average_price"] == 100.75
+
+        repeated = service.evaluate()
+        assert repeated["results"][0]["status"] == "ALREADY_ACTIVE"
+
+    assert [order["id"] for order in reconciler.calls] == [901, 901]
+    assert all(order["paper_fill_qty"] == 5 for order in reconciler.calls)
+    assert all(order["paper_fill_price"] == 100.75 for order in reconciler.calls)
+    assert executor.calls == []
+    assert order_repo.create_calls == 0
+    assert [order["id"] for order in order_repo.orders] == [901]
+
+
+def test_duplicate_paper_entry_fill_sqlite():
+    from core.order_reconciler import OrderReconciler
+    from repositories.settings_repository import SettingsRepository
+    from repositories.trade_repository import TradeRepository
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "paper_entry_reconciliation.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("""
+            CREATE TABLE tradefriend_trades (
+                id INTEGER PRIMARY KEY,
+                entry REAL,
+                sl REAL,
+                qty INTEGER,
+                initial_qty INTEGER,
+                remaining_qty INTEGER,
+                position_value REAL,
+                risk_amount REAL,
+                status TEXT,
+                updated_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE tradefriend_applied_order_fills (
+                order_id TEXT PRIMARY KEY,
+                trade_id INTEGER NOT NULL,
+                cumulative_qty INTEGER NOT NULL DEFAULT 0,
+                cumulative_value REAL NOT NULL DEFAULT 0,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_trades
+                (id, entry, sl, qty, initial_qty, remaining_qty,
+                 position_value, risk_amount, status)
+            VALUES (101, 100, 95, 5, 5, 5, 500, 25, 'ENTRY_IN_PROGRESS')
+        """)
+        conn.execute("""
+            CREATE TABLE tradefriend_settings (
+                id INTEGER PRIMARY KEY,
+                available_swing_capital REAL,
+                updated_on TEXT
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_settings
+                (id, available_swing_capital) VALUES (1, 10000)
+        """)
+        conn.commit()
+        conn.close()
+
+        def connect_trade_db():
+            connection = sqlite3.connect(str(db_path))
+            connection.row_factory = sqlite3.Row
+            return connection
+
+        trade_repo = TradeRepository.__new__(TradeRepository)
+        trade_repo.db_path = str(db_path)
+        trade_repo._connect = connect_trade_db
+
+        class FakeOrderRepository:
+            def update_order_status(self, **kwargs):
+                return True
+
+            def update_reconciliation(self, **kwargs):
+                return True
+
+        settings_repo = SettingsRepository.__new__(SettingsRepository)
+        settings_repo.db_path = str(db_path)
+        reconciler = OrderReconciler(
+            order_repo=FakeOrderRepository(),
+            trade_repo=trade_repo,
+            status_provider=lambda order: {
+                "status": "complete",
+                "filled_qty": 5,
+                "avg_price": 100,
+            },
+            settings_repo=settings_repo,
+            trade_finalizer=object(),
+        )
+        order = {
+            "id": 701,
+            "trade_id": 101,
+            "leg_type": "ENTRY",
+            "qty": 5,
+            "filled_qty": 0,
+            "recon_retry_count": 0,
+        }
+
+        assert reconciler.reconcile_order(order) == "reconciled"
+        assert reconciler.reconcile_order(order) == "reconciled"
+
+        conn = sqlite3.connect(db_path)
+        trade = conn.execute(
+            "SELECT qty, remaining_qty, position_value, status "
+            "FROM tradefriend_trades WHERE id = 101"
+        ).fetchone()
+        capital = conn.execute(
+            "SELECT available_swing_capital "
+            "FROM tradefriend_settings WHERE id = 1"
+        ).fetchone()[0]
+        fill_count = conn.execute(
+            "SELECT COUNT(*) FROM tradefriend_applied_order_fills "
+            "WHERE order_id = '701'"
+        ).fetchone()[0]
+        conn.close()
+
+        assert trade == (5, 5, 500, "OPEN")
+        assert capital == 9500
+        assert fill_count == 1
+
+
+def _run_watchlist_recovery_after_accounting_failure(failure_stage):
+    from core.order_reconciler import OrderReconciler
+    from core.watchlist_entry_service import WatchlistEntryService
+    from repositories.order_repository import OrderRepository
+    from repositories.settings_repository import SettingsRepository
+    from repositories.trade_repository import TradeRepository
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "watchlist_recovery.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("""
+            CREATE TABLE tradefriend_trades (
+                id INTEGER PRIMARY KEY,
+                symbol TEXT,
+                side TEXT,
+                entry REAL,
+                sl REAL,
+                qty INTEGER,
+                initial_qty INTEGER,
+                remaining_qty INTEGER,
+                position_value REAL,
+                risk_amount REAL,
+                status TEXT,
+                updated_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE tradefriend_applied_order_fills (
+                order_id TEXT PRIMARY KEY,
+                trade_id INTEGER NOT NULL,
+                cumulative_qty INTEGER NOT NULL DEFAULT 0,
+                cumulative_value REAL NOT NULL DEFAULT 0,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_trades
+                (id, symbol, side, entry, sl, qty, initial_qty,
+                 remaining_qty, position_value, risk_amount, status)
+            VALUES
+                (101, 'TEST-EQ', 'BUY', 100, 95, 5, 5, 5, 500, 25,
+                 'ENTRY_IN_PROGRESS')
+        """)
+        conn.execute("""
+            CREATE TABLE tradefriend_settings (
+                id INTEGER PRIMARY KEY,
+                available_swing_capital REAL,
+                updated_on TEXT
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_settings
+                (id, available_swing_capital) VALUES (1, 10000)
+        """)
+        conn.execute("""
+            CREATE TABLE tradefriend_orders (
+                id INTEGER PRIMARY KEY,
+                trade_id INTEGER NOT NULL,
+                broker TEXT NOT NULL,
+                broker_order_id TEXT NOT NULL,
+                leg_type TEXT NOT NULL,
+                order_mode TEXT NOT NULL,
+                side TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                filled_qty INTEGER DEFAULT 0,
+                avg_price REAL,
+                status TEXT NOT NULL,
+                rejection_reason TEXT,
+                recon_retry_count INTEGER DEFAULT 0,
+                recon_error TEXT,
+                last_reconciled_at TEXT,
+                created_on TEXT,
+                updated_on TEXT,
+                paper_fill_qty INTEGER,
+                paper_fill_price REAL,
+                paper_fill_at TEXT
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_orders
+                (id, trade_id, broker, broker_order_id, leg_type,
+                 order_mode, side, qty, filled_qty, status,
+                 paper_fill_qty, paper_fill_price)
+            VALUES
+                (701, 101, 'PAPER', 'PAPER-RECOVERY-701', 'ENTRY',
+                 'PAPER', 'BUY', 5, 0, 'PENDING', 5, 100)
+        """)
+        conn.commit()
+        conn.close()
+
+        def connect_trade_db():
+            connection = sqlite3.connect(str(db_path))
+            connection.row_factory = sqlite3.Row
+            return connection
+
+        trade_repo = TradeRepository.__new__(TradeRepository)
+        trade_repo.db_path = str(db_path)
+        trade_repo._connect = connect_trade_db
+
+        settings_repo = SettingsRepository.__new__(SettingsRepository)
+        settings_repo.db_path = str(db_path)
+
+        order_repo = OrderRepository.__new__(OrderRepository)
+        order_repo.db_path = str(db_path)
+
+        if failure_stage == "capital":
+            apply_capital = settings_repo.apply_order_capital_fill
+            failure = {"pending": True}
+
+            def fail_capital_once(*args, **kwargs):
+                if failure["pending"]:
+                    failure["pending"] = False
+                    raise RuntimeError("Injected capital checkpoint failure")
+                return apply_capital(*args, **kwargs)
+
+            settings_repo.apply_order_capital_fill = fail_capital_once
+
+        elif failure_stage == "order_status":
+            update_order_status = order_repo.update_order_status
+            failure = {"pending": True}
+
+            def fail_status_once(**kwargs):
+                if failure["pending"]:
+                    failure["pending"] = False
+                    return False
+                return update_order_status(**kwargs)
+
+            order_repo.update_order_status = fail_status_once
+
+        else:
+            raise ValueError(f"Unknown failure stage: {failure_stage}")
+
+        class FakeWatchlistRepository:
+            def fetch_all(self):
+                return [{"symbol": "TEST-EQ", "status": "WATCH"}]
+
+        class FakeSwingPlanRepository:
+            def get_valid_approved_plan_ids(self, today):
+                return [501]
+
+            def get_latest_approved_plan_id_by_symbol(self, symbol):
+                return 501
+
+        class FakeQuoteProvider:
+            def get_ltp(self, **kwargs):
+                raise AssertionError("Recovery must use the persisted fill.")
+
+        class FakeEntryExecutor:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, trade_id, paper_fill_price=None):
+                self.calls.append((trade_id, paper_fill_price))
+                raise AssertionError("Recovery must not submit another order.")
+
+        executor = FakeEntryExecutor()
+
+        def reconciler_factory(status_provider):
+            return OrderReconciler(
+                order_repo=order_repo,
+                trade_repo=trade_repo,
+                status_provider=status_provider,
+                settings_repo=settings_repo,
+                trade_finalizer=object(),
+            )
+
+        service = WatchlistEntryService(
+            watchlist_repo=FakeWatchlistRepository(),
+            swing_plan_repo=FakeSwingPlanRepository(),
+            trade_repo=trade_repo,
+            quote_provider=FakeQuoteProvider(),
+            entry_executor=executor,
+            order_repo=order_repo,
+            order_reconciler_factory=reconciler_factory,
+        )
+
+        with patch("config.trading_config.PAPER_TRADE", True):
+            initial = service.evaluate()
+            assert (
+                initial["results"][0]["status"]
+                == "PENDING_RECONCILIATION"
+            )
+
+            conn = sqlite3.connect(db_path)
+            first_state = conn.execute("""
+                SELECT t.status, o.status, s.available_swing_capital
+                FROM tradefriend_trades AS t
+                JOIN tradefriend_orders AS o ON o.trade_id = t.id
+                JOIN tradefriend_settings AS s ON s.id = 1
+                WHERE t.id = 101 AND o.id = 701
+            """).fetchone()
+            conn.close()
+
+            assert first_state[0] == "OPEN"
+            assert first_state[1] == "PENDING"
+            expected_capital = 10000 if failure_stage == "capital" else 9500
+            assert first_state[2] == expected_capital
+
+            recovered = service.evaluate()
+            assert recovered["results"][0]["status"] == "EXECUTED"
+            assert recovered["results"][0]["recovered"] is True
+            assert recovered["results"][0]["order_id"] == 701
+
+            repeated = service.evaluate()
+            assert repeated["results"][0]["status"] == "ALREADY_ACTIVE"
+
+        conn = sqlite3.connect(db_path)
+        trade = conn.execute("""
+            SELECT status, qty, remaining_qty, position_value
+            FROM tradefriend_trades WHERE id = 101
+        """).fetchone()
+        order = conn.execute("""
+            SELECT status, filled_qty, paper_fill_qty, paper_fill_price
+            FROM tradefriend_orders WHERE id = 701
+        """).fetchone()
+        capital = conn.execute("""
+            SELECT available_swing_capital
+            FROM tradefriend_settings WHERE id = 1
+        """).fetchone()[0]
+        trade_fill_count = conn.execute("""
+            SELECT COUNT(*) FROM tradefriend_applied_order_fills
+            WHERE order_id = '701'
+        """).fetchone()[0]
+        capital_fill_count = conn.execute("""
+            SELECT COUNT(*) FROM tradefriend_order_capital
+            WHERE order_id = 701 AND leg_type = 'ENTRY'
+        """).fetchone()[0]
+        order_count = conn.execute(
+            "SELECT COUNT(*) FROM tradefriend_orders WHERE trade_id = 101"
+        ).fetchone()[0]
+        conn.close()
+
+        assert trade == ("OPEN", 5, 5, 500)
+        assert order == ("FILLED", 5, 5, 100)
+        assert capital == 9500
+        assert trade_fill_count == 1
+        assert capital_fill_count == 1
+        assert order_count == 1
+        assert executor.calls == []
+
+
+def test_watchlist_recovery_after_trade_accounting():
+    _run_watchlist_recovery_after_accounting_failure("capital")
+
+
+def test_watchlist_recovery_after_capital_accounting():
+    _run_watchlist_recovery_after_accounting_failure("order_status")
 
 
 def test_order_reconciler():
@@ -3079,6 +4446,549 @@ def test_exit_order_reconciliation_sqlite():
         assert trade["status"] == "EXITED"
 
         print("Full exit reconciliation: OK")
+
+
+def _run_paper_full_exit_recovery(failure_stage):
+    from core.order_reconciler import OrderReconciler
+    from core.trade_finalizer import TradeFinalizer
+    from core.trade_scheduler import TradeScheduler
+    from repositories.order_repository import OrderRepository
+    from repositories.settings_repository import SettingsRepository
+    from repositories.trade_history_repository import TradeHistoryRepository
+    from repositories.trade_repository import TradeRepository
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        trade_db = Path(temp_dir) / "trades.db"
+        order_db = Path(temp_dir) / "orders.db"
+        history_db = Path(temp_dir) / "history.db"
+
+        conn = sqlite3.connect(trade_db)
+        conn.execute("""
+            CREATE TABLE tradefriend_trades (
+                id INTEGER PRIMARY KEY,
+                swing_plan_id INTEGER,
+                symbol TEXT,
+                side TEXT,
+                entry REAL,
+                sl REAL,
+                trailing_sl REAL,
+                target REAL,
+                qty INTEGER,
+                initial_qty INTEGER,
+                remaining_qty INTEGER,
+                position_value REAL,
+                partial_booked_qty INTEGER DEFAULT 0,
+                realized_pnl REAL DEFAULT 0,
+                exit_proceeds REAL NOT NULL DEFAULT 0,
+                exit_reason TEXT,
+                closed_on TEXT,
+                risk_amount REAL,
+                confidence REAL,
+                status TEXT,
+                hold_mode INTEGER DEFAULT 0,
+                entry_day TEXT,
+                created_on TEXT,
+                updated_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE tradefriend_applied_order_fills (
+                order_id TEXT PRIMARY KEY,
+                trade_id INTEGER NOT NULL,
+                cumulative_qty INTEGER NOT NULL DEFAULT 0,
+                cumulative_value REAL NOT NULL DEFAULT 0,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_trades (
+                id, symbol, side, entry, sl, target, qty, initial_qty,
+                remaining_qty, position_value, status
+            ) VALUES (101, 'TEST-EQ', 'BUY', 100, 90, 120,
+                      5, 5, 5, 500, 'OPEN')
+        """)
+        conn.execute("""
+            CREATE TABLE tradefriend_settings (
+                id INTEGER PRIMARY KEY,
+                available_swing_capital REAL,
+                updated_on TEXT
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_settings
+                (id, available_swing_capital) VALUES (1, 9000)
+        """)
+        conn.commit()
+        conn.close()
+
+        conn = sqlite3.connect(order_db)
+        conn.execute("""
+            CREATE TABLE tradefriend_orders (
+                id INTEGER PRIMARY KEY,
+                trade_id INTEGER,
+                broker TEXT,
+                broker_order_id TEXT,
+                leg_type TEXT,
+                order_mode TEXT,
+                side TEXT,
+                qty INTEGER,
+                filled_qty INTEGER DEFAULT 0,
+                avg_price REAL DEFAULT 0,
+                status TEXT,
+                rejection_reason TEXT,
+                recon_retry_count INTEGER DEFAULT 0,
+                recon_error TEXT,
+                last_reconciled_at TEXT,
+                created_on TEXT,
+                updated_on TEXT,
+                paper_fill_qty INTEGER,
+                paper_fill_price REAL,
+                paper_fill_at TEXT
+            )
+        """)
+        conn.execute("""
+            INSERT INTO tradefriend_orders (
+                id, trade_id, broker, broker_order_id, leg_type,
+                order_mode, side, qty, status, created_on, updated_on,
+                paper_fill_qty, paper_fill_price, paper_fill_at
+            ) VALUES (
+                811, 101, 'PAPER', 'PAPER-EXIT-811', 'EXIT',
+                'PAPER', 'SELL', 5, 'PENDING', CURRENT_TIMESTAMP,
+                CURRENT_TIMESTAMP, 5, 120, CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+        conn = sqlite3.connect(history_db)
+        conn.execute("""
+            CREATE TABLE tradefriend_trade_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT,
+                entry REAL,
+                sl REAL,
+                target REAL,
+                qty INTEGER,
+                initial_qty INTEGER,
+                exit_price REAL,
+                exit_reason TEXT,
+                position_value REAL,
+                risk_amount REAL,
+                confidence REAL,
+                status TEXT,
+                entry_day TEXT,
+                created_on TEXT,
+                closed_on TEXT,
+                source_trade_id INTEGER UNIQUE,
+                exit_proceeds REAL,
+                realized_pnl REAL
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+        trade_repo = TradeRepository.__new__(TradeRepository)
+        trade_repo.db_path = str(trade_db)
+        audit_db = Path(temp_dir) / "audit.db"
+        conn = sqlite3.connect(audit_db)
+        conn.execute("""
+            CREATE TABLE tradefriend_order_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trade_id INTEGER,
+                symbol TEXT NOT NULL,
+                broker TEXT NOT NULL,
+                order_mode TEXT NOT NULL,
+                side TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                resolved_id TEXT,
+                exchange TEXT,
+                product TEXT,
+                order_type TEXT,
+                request_payload TEXT,
+                response_payload TEXT,
+                status TEXT NOT NULL,
+                error_message TEXT,
+                created_on TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+        conn.close()
+        order_repo = OrderRepository(
+            db_path=order_db,
+            audit_db_path=audit_db,
+        )
+        settings_repo = SettingsRepository.__new__(SettingsRepository)
+        settings_repo.db_path = str(trade_db)
+        history_repo = TradeHistoryRepository.__new__(TradeHistoryRepository)
+        history_repo.db_path = str(history_db)
+
+        create_calls = []
+
+        def forbidden_create(_order):
+            create_calls.append(_order)
+            raise AssertionError("Recovery must not create another order.")
+
+        order_repo.create_order = forbidden_create
+
+        if failure_stage == "trade_accounting":
+            apply_capital = settings_repo.apply_order_capital_fill
+            pending_failure = {"value": True}
+
+            def fail_capital_once(*args, **kwargs):
+                if pending_failure["value"]:
+                    pending_failure["value"] = False
+                    raise RuntimeError("Injected failure after trade accounting")
+                return apply_capital(*args, **kwargs)
+
+            settings_repo.apply_order_capital_fill = fail_capital_once
+
+        base_finalizer = TradeFinalizer(trade_repo, history_repo)
+
+        class FailOnceFinalizer:
+            def __init__(self):
+                self.failed = False
+
+            def finalize(self, trade_id):
+                if failure_stage == "capital_accounting" and not self.failed:
+                    self.failed = True
+                    raise RuntimeError(
+                        "Injected failure after capital accounting"
+                    )
+                return base_finalizer.finalize(trade_id)
+
+        finalizer = FailOnceFinalizer()
+        seen_order_ids = []
+
+        def persisted_status(order):
+            seen_order_ids.append(order["id"])
+            return TradeScheduler._paper_exit_fill_status(order)
+
+        reconciler = OrderReconciler(
+            order_repo=order_repo,
+            trade_repo=trade_repo,
+            status_provider=persisted_status,
+            settings_repo=settings_repo,
+            trade_finalizer=finalizer,
+        )
+
+        first = TradeScheduler._reconcile_pending_paper_exit_orders(
+            order_repo, trade_repo, reconciler
+        )
+        assert len(first["failed"]) == 1
+        assert first["failed"][0]["order_id"] == 811
+        assert first["reconciled"] == 0
+
+        conn = sqlite3.connect(trade_db)
+        after_failure = conn.execute("""
+            SELECT t.status, t.remaining_qty, s.available_swing_capital
+            FROM tradefriend_trades AS t
+            JOIN tradefriend_settings AS s ON s.id = 1
+            WHERE t.id = 101
+        """).fetchone()
+        conn.close()
+        assert after_failure[0] == "EXITED"
+        assert after_failure[1] == 0
+        if failure_stage == "trade_accounting":
+            assert after_failure[2] == 9000
+        else:
+            assert after_failure[2] == 9600
+
+        conn = sqlite3.connect(history_db)
+        history_before_retry = conn.execute(
+            "SELECT COUNT(*) FROM tradefriend_trade_history"
+        ).fetchone()[0]
+        conn.close()
+        assert history_before_retry == 0
+
+        recovered = TradeScheduler._reconcile_pending_paper_exit_orders(
+            order_repo, trade_repo, reconciler
+        )
+        assert recovered["reconciled"] == 1
+        assert recovered["manual_review"] == []
+        assert recovered["failed"] == []
+
+        repeated = TradeScheduler._reconcile_pending_paper_exit_orders(
+            order_repo, trade_repo, reconciler
+        )
+        assert repeated["orders"] == []
+
+        conn = sqlite3.connect(trade_db)
+        trade = conn.execute("""
+            SELECT status, remaining_qty, partial_booked_qty,
+                   realized_pnl, exit_proceeds
+            FROM tradefriend_trades WHERE id = 101
+        """).fetchone()
+        capital = conn.execute(
+            "SELECT available_swing_capital FROM tradefriend_settings WHERE id = 1"
+        ).fetchone()[0]
+        trade_fill_count = conn.execute("""
+            SELECT COUNT(*) FROM tradefriend_applied_order_fills
+            WHERE order_id = '811'
+        """).fetchone()[0]
+        capital_fill_count = conn.execute("""
+            SELECT COUNT(*) FROM tradefriend_order_capital
+            WHERE order_id = 811 AND leg_type = 'EXIT'
+        """).fetchone()[0]
+        conn.close()
+
+        conn = sqlite3.connect(order_db)
+        order = conn.execute("""
+            SELECT id, status, filled_qty, avg_price
+            FROM tradefriend_orders WHERE id = 811
+        """).fetchone()
+        order_count = conn.execute(
+            "SELECT COUNT(*) FROM tradefriend_orders WHERE trade_id = 101"
+        ).fetchone()[0]
+        conn.close()
+
+        conn = sqlite3.connect(history_db)
+        history_count = conn.execute("""
+            SELECT COUNT(*) FROM tradefriend_trade_history
+            WHERE source_trade_id = 101
+        """).fetchone()[0]
+        conn.close()
+
+        assert trade == ("EXITED", 0, 5, 100, 600)
+        assert capital == 9600
+        assert order == (811, "FILLED", 5, 120)
+        assert trade_fill_count == 1
+        assert capital_fill_count == 1
+        assert order_count == 1
+        assert history_count == 1
+        assert create_calls == []
+        assert seen_order_ids == [811, 811]
+
+
+def test_paper_full_exit_recovery_after_trade_accounting():
+    _run_paper_full_exit_recovery("trade_accounting")
+
+
+def test_paper_full_exit_recovery_after_capital_accounting():
+    _run_paper_full_exit_recovery("capital_accounting")
+
+
+def test_paper_exit_recovery_manual_review():
+    from core.trade_scheduler import TradeScheduler
+
+    orders = [
+        {"id": 1, "trade_id": None, "leg_type": "EXIT"},
+        {"id": 2, "trade_id": 7, "leg_type": "EXIT", "qty": 2},
+        {"id": 3, "trade_id": 8, "leg_type": "EXIT", "qty": 2},
+        {"id": 4, "trade_id": 8, "leg_type": "EXIT", "qty": 2},
+        {
+            "id": 5,
+            "trade_id": 9,
+            "leg_type": "EXIT",
+            "qty": 2,
+            "paper_fill_qty": 2,
+            "paper_fill_price": 101,
+        },
+    ]
+
+    class FakeOrderRepository:
+        def fetch_pending_paper_reconciliation(self, limit=100):
+            return orders
+
+    class FakeTradeRepository:
+        def fetch_by_id(self, trade_id):
+            if trade_id == 9:
+                return None
+            return {"id": trade_id, "status": "OPEN"}
+
+        def fetch_applied_order_fill(self, order_id):
+            return None
+
+    class FakeReconciler:
+        def __init__(self):
+            self.calls = []
+
+        def reconcile_order(self, order):
+            self.calls.append(order["id"])
+
+    reconciler = FakeReconciler()
+    result = TradeScheduler._reconcile_pending_paper_exit_orders(
+        FakeOrderRepository(),
+        FakeTradeRepository(),
+        reconciler,
+    )
+
+    assert result["reconciled"] == 0
+    assert len(result["manual_review"]) == 5
+    assert reconciler.calls == []
+
+
+def test_paper_orphan_exit_allows_valid_order_reconciliation():
+    from core.trade_scheduler import TradeScheduler
+
+    orders = [
+        {
+            "id": 1000 + index,
+            "trade_id": 10000 + index,
+            "leg_type": "ENTRY",
+        }
+        for index in range(100)
+    ] + [
+        {"id": 1, "trade_id": None, "leg_type": "EXIT"},
+        {
+            "id": 2,
+            "trade_id": 101,
+            "leg_type": "EXIT",
+            "qty": 3,
+            "paper_fill_qty": 3,
+            "paper_fill_price": 120,
+        },
+    ]
+    requested_limits = []
+
+    class FakeOrderRepository:
+        def fetch_pending_paper_reconciliation(self, limit=100):
+            requested_limits.append(limit)
+            return orders[:limit]
+
+    class FakeTradeRepository:
+        def fetch_by_id(self, trade_id):
+            return {"id": trade_id, "status": "OPEN"}
+
+    class FakeReconciler:
+        def __init__(self):
+            self.order_ids = []
+
+        def reconcile_order(self, order):
+            self.order_ids.append(order["id"])
+            return "reconciled"
+
+    reconciler = FakeReconciler()
+    result = TradeScheduler._reconcile_pending_paper_exit_orders(
+        FakeOrderRepository(),
+        FakeTradeRepository(),
+        reconciler,
+    )
+
+    assert result["block_new_exit_orders"] is True
+    assert result["reconciled"] == 1
+    assert [item["order_id"] for item in result["manual_review"]] == [1]
+    assert reconciler.order_ids == [2]
+    assert requested_limits == [100, 200]
+
+
+def test_paper_orphan_exit_blocks_creation_until_resolved():
+    from unittest.mock import MagicMock, patch
+
+    import core.trade_scheduler as scheduler_module
+
+    class FakeRepository:
+        def close(self):
+            pass
+
+    class FakeOrderRepository(FakeRepository):
+        def __init__(self):
+            self.pending = [{
+                "id": 44,
+                "trade_id": None,
+                "leg_type": "EXIT",
+                "broker": "PAPER",
+                "order_mode": "PAPER",
+                "qty": 5,
+                "paper_fill_qty": 5,
+                "paper_fill_price": 120,
+            }]
+            self.created = []
+
+        def fetch_pending_paper_reconciliation(self, limit=100):
+            return list(self.pending)
+
+    class FakeExitExecutor:
+        def __init__(self, order_repo):
+            self.order_repo = order_repo
+            self.calls = []
+
+        def execute_full_exit(
+            self,
+            trade_id,
+            reason,
+            paper_fill_price=None,
+        ):
+            self.calls.append((trade_id, reason, paper_fill_price))
+            order = {
+                "id": 45,
+                "trade_id": trade_id,
+                "leg_type": "EXIT",
+                "broker": "PAPER",
+                "order_mode": "PAPER",
+                "qty": 5,
+                "paper_fill_qty": 5,
+                "paper_fill_price": paper_fill_price,
+            }
+            self.order_repo.created.append(order)
+            self.order_repo.pending.append(order)
+            return {"success": True, "order_id": 45}
+
+    class FakeReconciler:
+        def __init__(self, status_provider):
+            self.status_provider = status_provider
+            self.order_ids = []
+
+        def reconcile_order(self, order):
+            self.order_ids.append(order["id"])
+            self.status_provider(order)
+            return "reconciled"
+
+    order_repo = FakeOrderRepository()
+    trade_repo = FakeRepository()
+    trade_repo.fetch_open_trades = MagicMock(return_value=[{"id": 101}])
+    settings_repo = FakeRepository()
+    settings_repo.connection = MagicMock()
+    history_repo = FakeRepository()
+    stock_repo = FakeRepository()
+    monitor = MagicMock()
+    monitor.monitor_open_trades.return_value = [{
+        "trade_id": 101,
+        "ltp": 120,
+        "partial_booking": None,
+        "exit_signal": "TARGET_HIT_FULL",
+    }]
+    executor = FakeExitExecutor(order_repo)
+    reconciler_instances = []
+
+    def reconciler_factory(
+        order_repo,
+        trade_repo,
+        status_provider,
+        settings_repo=None,
+        trade_finalizer=None,
+    ):
+        reconciler = FakeReconciler(status_provider)
+        reconciler_instances.append(reconciler)
+        return reconciler
+
+    with (
+        patch.object(scheduler_module.trading_config, "PAPER_TRADE", True),
+        patch.object(scheduler_module, "StockRepository", return_value=stock_repo),
+        patch.object(scheduler_module, "TradeRepository", return_value=trade_repo),
+        patch.object(scheduler_module, "OrderRepository", return_value=order_repo),
+        patch.object(scheduler_module, "SettingsRepository", return_value=settings_repo),
+        patch.object(scheduler_module, "TradeHistoryRepository", return_value=history_repo),
+        patch.object(scheduler_module, "TradeFinalizer", return_value=FakeRepository()),
+        patch.object(scheduler_module, "OrderReconciler", side_effect=reconciler_factory),
+        patch.object(scheduler_module, "NSEQuoteProvider"),
+        patch.object(scheduler_module, "TrailingStopManager"),
+        patch.object(scheduler_module, "TradeMonitor", return_value=monitor),
+        patch.object(scheduler_module, "ExitExecutor", return_value=executor),
+    ):
+        blocked = scheduler_module.TradeScheduler._run_paper_trade_monitoring()
+        assert blocked["new_exit_orders_blocked"] is True
+        assert blocked["exit_orders_created"] == 0
+        assert executor.calls == []
+
+        # Resolving the orphan allows the next monitoring cycle to proceed.
+        order_repo.pending.clear()
+        resumed = scheduler_module.TradeScheduler._run_paper_trade_monitoring()
+
+    assert resumed["new_exit_orders_blocked"] is False
+    assert resumed["exit_orders_created"] == 1
+    assert executor.calls == [(101, "TARGET_HIT_FULL", 120.0)]
+    assert order_repo.created[0]["id"] == 45
+    assert reconciler_instances[-1].order_ids == [45]
 
 
 def test_apply_entry_fill_sqlite():
@@ -3682,6 +5592,8 @@ def test_paper_monitoring_orchestration():
                     "id": 101,
                     "trade_id": 1,
                     "qty": 2,
+                    "paper_fill_qty": 2,
+                    "paper_fill_price": 125.0,
                     "leg_type": "PARTIAL_EXIT",
                     "broker": "PAPER",
                     "order_mode": "PAPER",
@@ -3691,6 +5603,8 @@ def test_paper_monitoring_orchestration():
                     "id": 102,
                     "trade_id": 2,
                     "qty": 5,
+                    "paper_fill_qty": 5,
+                    "paper_fill_price": 200.0,
                     "leg_type": "EXIT",
                     "broker": "PAPER",
                     "order_mode": "PAPER",
@@ -3699,7 +5613,7 @@ def test_paper_monitoring_orchestration():
             ]
             self.fetch_count = 0
 
-        def fetch_pending_paper_reconciliation(self):
+        def fetch_pending_paper_reconciliation(self, limit=100):
             self.fetch_count += 1
             if self.fetch_count == 1:
                 return []
@@ -3710,7 +5624,13 @@ def test_paper_monitoring_orchestration():
             self.partial_calls = []
             self.full_calls = []
 
-        def execute_partial_exit(self, trade_id, qty, reason):
+        def execute_partial_exit(
+            self,
+            trade_id,
+            qty,
+            reason,
+            paper_fill_price=None,
+        ):
             self.partial_calls.append((trade_id, qty, reason))
             return {
                 "success": True,
@@ -3723,7 +5643,12 @@ def test_paper_monitoring_orchestration():
                 "reason": reason,
             }
 
-        def execute_full_exit(self, trade_id, reason):
+        def execute_full_exit(
+            self,
+            trade_id,
+            reason,
+            paper_fill_price=None,
+        ):
             self.full_calls.append((trade_id, reason))
             return {
                 "success": True,
@@ -4239,7 +6164,10 @@ def test_paper_partial_exit_sqlite():
                 trading_config, "PAPER_TRADE", True
             ):
                 result = executor.execute_partial_exit(
-                    1, 2, reason="TEST_PARTIAL"
+                    1,
+                    2,
+                    reason="TEST_PARTIAL",
+                    paper_fill_price=125,
                 )
 
             assert result["success"] is True
@@ -4259,6 +6187,9 @@ def test_paper_partial_exit_sqlite():
             assert order["qty"] == 2
             assert order["filled_qty"] == 0
             assert order["status"] == "PENDING"
+            assert order["paper_fill_qty"] == 2
+            assert order["paper_fill_price"] == 125
+            assert order["paper_fill_at"]
 
             audits = order_repo.fetch_audit_by_trade(1)
 
@@ -4306,7 +6237,9 @@ def test_paper_full_exit_sqlite():
                 trading_config, "PAPER_TRADE", True
             ):
                 result = executor.execute_full_exit(
-                    1, reason="TEST_FULL"
+                    1,
+                    reason="TEST_FULL",
+                    paper_fill_price=200,
                 )
 
             assert result["success"] is True
@@ -4326,6 +6259,9 @@ def test_paper_full_exit_sqlite():
             assert order["qty"] == 3
             assert order["filled_qty"] == 0
             assert order["status"] == "PENDING"
+            assert order["paper_fill_qty"] == 3
+            assert order["paper_fill_price"] == 200
+            assert order["paper_fill_at"]
 
             audits = order_repo.fetch_audit_by_trade(1)
 

@@ -199,6 +199,7 @@ class OrderReconciler:
         # 1. Apply trade quantity and P&L accounting.
         if leg_type == "ENTRY":
             updated = self.trade_repo.apply_entry_fill(
+                order_id=order_id,
                 trade_id=trade_id,
                 filled_qty=filled_qty,
                 avg_price=avg_price,

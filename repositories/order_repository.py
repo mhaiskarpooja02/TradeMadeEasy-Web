@@ -18,6 +18,7 @@ class OrderRepository:
         "leg_type", "order_mode", "side", "qty", "filled_qty",
         "avg_price", "status", "rejection_reason", "recon_retry_count",
         "recon_error", "last_reconciled_at", "created_on", "updated_on",
+        "paper_fill_qty", "paper_fill_price", "paper_fill_at",
     )
 
     AUDIT_COLUMNS = (
@@ -26,12 +27,37 @@ class OrderRepository:
         "request_payload", "response_payload", "status", "error_message",
     )
 
+    def _ensure_paper_fill_columns(self):
+        required = {
+            "paper_fill_qty": "INTEGER",
+            "paper_fill_price": "REAL",
+            "paper_fill_at": "TEXT",
+        }
+
+        with closing(self._connect(self.db_path)) as conn:
+            existing = {
+                row["name"]
+                for row in conn.execute(
+                    f"PRAGMA table_info({self.ORDER_TABLE})"
+                ).fetchall()
+            }
+
+            for column, data_type in required.items():
+                if column not in existing:
+                    conn.execute(
+                        f"ALTER TABLE {self.ORDER_TABLE} "
+                        f"ADD COLUMN {column} {data_type}"
+                    )
+
+            conn.commit()
+
     def __init__(self, db_path=None, audit_db_path=None):
         self.db_path = str(db_path or ORDERS_DB)
         self.audit_db_path = str(audit_db_path or ORDER_AUDIT_DB)
         self.logger = get_logger(__name__)
 
         self._validate_database(self.db_path, self.ORDER_TABLE)
+        self._ensure_paper_fill_columns()
         self._validate_database(self.audit_db_path, self.AUDIT_TABLE)
 
     @staticmethod

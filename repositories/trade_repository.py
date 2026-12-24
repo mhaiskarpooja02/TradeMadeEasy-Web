@@ -153,6 +153,23 @@ class TradeRepository:
             ).fetchone()
             return self._dict(row)
 
+    def fetch_applied_order_fill(self, order_id):
+        order_id = str(order_id).strip()
+
+        if not order_id:
+            return None
+
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM {self.FILL_TABLE}
+                WHERE order_id = ?
+                """,
+                (order_id,),
+            ).fetchone()
+
+        return self._dict(row)
+
     def fetch_ready_by_symbol(self, symbol):
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -865,14 +882,26 @@ class TradeRepository:
 
         return float(row["total"] or 0)
 
+
     def apply_entry_fill(
         self,
         trade_id,
         filled_qty,
         avg_price,
         complete=False,
-        failed=False
+        failed=False,
+        order_id=None,
     ):
+        # Preserve backward compatibility for callers that do not
+        # supply an order ID.
+        use_order_ledger = order_id is not None
+
+        if use_order_ledger:
+            order_id = str(order_id).strip()
+            if not order_id:
+                raise ValueError("Order ID cannot be blank.")
+
+        trade_id = int(trade_id)
         filled_qty = int(filled_qty)
         avg_price = float(avg_price)
 
@@ -882,30 +911,55 @@ class TradeRepository:
         if avg_price < 0:
             raise ValueError("Average price cannot be negative.")
 
+        if filled_qty > 0 and avg_price <= 0:
+            raise ValueError(
+                "Average price must be positive for a fill."
+            )
+
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
             row = conn.execute(
                 f"SELECT * FROM {self.TABLE} WHERE id = ?",
-                (trade_id,)
+                (trade_id,),
             ).fetchone()
 
             if row is None:
                 return False
 
             trade = dict(row)
-            status_before = trade["status"]
+
+            # Only order-aware reconciliation accesses the ledger.
+            ledger = None
+            if use_order_ledger:
+                ledger = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM {self.FILL_TABLE}
+                    WHERE order_id = ?
+                    """,
+                    (order_id,),
+                ).fetchone()
+
+                if ledger and int(ledger["trade_id"]) != trade_id:
+                    raise ValueError(
+                        "Order ID is already linked to another trade."
+                    )
+
+            status_before = str(
+                trade.get("status") or ""
+            ).upper()
 
             if status_before not in (
-                "ENTRY_IN_PROGRESS", "PARTIAL", "OPEN"
+                "ENTRY_IN_PROGRESS",
+                "PARTIAL",
+                "OPEN",
+                "INVALID",
             ):
                 return False
 
             planned_qty = int(
-                trade["initial_qty"] or trade["qty"]
-            )
-
-            previous_filled = (
-                0 if status_before == "ENTRY_IN_PROGRESS"
-                else int(trade["qty"] or 0)
+                trade["initial_qty"] or trade["qty"] or 0
             )
 
             if filled_qty > planned_qty:
@@ -913,16 +967,104 @@ class TradeRepository:
                     "Filled quantity exceeds planned quantity."
                 )
 
+            if ledger:
+                previous_filled = int(
+                    ledger["cumulative_qty"] or 0
+                )
+                previous_value = round(
+                    float(ledger["cumulative_value"] or 0),
+                    2,
+                )
+            else:
+                # Legacy cumulative-fill checkpoint.
+                previous_filled = (
+                    0 if status_before == "ENTRY_IN_PROGRESS"
+                    else int(trade["qty"] or 0)
+                )
+
+                previous_value = (
+                    round(
+                        float(
+                            trade.get("position_value")
+                            or (
+                                previous_filled
+                                * float(trade.get("entry") or 0)
+                            )
+                        ),
+                        2,
+                    )
+                    if previous_filled > 0
+                    else 0.0
+                )
+
             if filled_qty < previous_filled:
                 raise ValueError(
                     "Cumulative filled quantity cannot decrease."
                 )
 
+            cumulative_value = (
+                round(filled_qty * avg_price, 2)
+                if filled_qty
+                else 0.0
+            )
+
+            # Repeated cumulative quantity: do not apply twice.
+            if filled_qty == previous_filled:
+                if filled_qty > 0 and ledger:
+                    if abs(
+                        cumulative_value - previous_value
+                    ) > 0.02:
+                        raise ValueError(
+                            "Broker revised average entry price "
+                            "without changing cumulative quantity. "
+                            "Manual review required."
+                        )
+
+                # A legacy call must never read or write the ledger.
+                if use_order_ledger and not ledger:
+                    conn.execute(
+                        f"""
+                        INSERT INTO {self.FILL_TABLE} (
+                            order_id,
+                            trade_id,
+                            cumulative_qty,
+                            cumulative_value
+                        )
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            order_id,
+                            trade_id,
+                            previous_filled,
+                            previous_value,
+                        ),
+                    )
+
+                if failed and filled_qty == 0:
+                    if status_before == "ENTRY_IN_PROGRESS":
+                        conn.execute(
+                            f"""
+                            UPDATE {self.TABLE}
+                            SET status = 'INVALID',
+                                qty = 0,
+                                remaining_qty = 0,
+                                position_value = 0,
+                                risk_amount = 0,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = ?
+                            """,
+                            (trade_id,),
+                        )
+
+                conn.commit()
+                return True
+
             if failed and filled_qty == 0:
                 if previous_filled > 0:
+                    conn.commit()
                     return True
 
-                cursor = conn.execute(
+                conn.execute(
                     f"""
                     UPDATE {self.TABLE}
                     SET status = 'INVALID',
@@ -933,18 +1075,39 @@ class TradeRepository:
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     """,
-                    (trade_id,)
+                    (trade_id,),
                 )
 
-                conn.commit()
-                return cursor.rowcount == 1
+                if use_order_ledger:
+                    conn.execute(
+                        f"""
+                        INSERT INTO {self.FILL_TABLE} (
+                            order_id,
+                            trade_id,
+                            cumulative_qty,
+                            cumulative_value
+                        )
+                        VALUES (?, ?, 0, 0)
+                        """,
+                        (order_id, trade_id),
+                    )
 
-            if filled_qty == 0:
+                conn.commit()
                 return True
 
-            if avg_price <= 0:
+            incremental_qty = filled_qty - previous_filled
+            incremental_value = round(
+                cumulative_value - previous_value, 2
+            )
+
+            if incremental_qty <= 0 or incremental_value <= 0:
                 raise ValueError(
-                    "Average price must be positive for a fill."
+                    "Invalid incremental entry fill."
+                )
+
+            if status_before == "INVALID":
+                raise ValueError(
+                    "Cannot apply additional fills to an INVALID trade."
                 )
 
             if status_before == "OPEN":
@@ -954,13 +1117,10 @@ class TradeRepository:
             else:
                 new_status = "PARTIAL"
 
-            position_value = round(
-                filled_qty * avg_price, 2
-            )
-
+            position_value = cumulative_value
             risk_amount = round(
-                abs(avg_price - float(trade["sl"]))
-                * filled_qty, 2
+                abs(avg_price - float(trade["sl"])) * filled_qty,
+                2,
             )
 
             cursor = conn.execute(
@@ -982,12 +1142,42 @@ class TradeRepository:
                     position_value,
                     risk_amount,
                     new_status,
-                    trade_id
-                )
+                    trade_id,
+                ),
             )
 
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    f"Could not update entry trade {trade_id}."
+                )
+
+            # Persist the cumulative order checkpoint only when
+            # a genuine order ID was supplied.
+            if use_order_ledger:
+                conn.execute(
+                    f"""
+                    INSERT INTO {self.FILL_TABLE} (
+                        order_id,
+                        trade_id,
+                        cumulative_qty,
+                        cumulative_value
+                    )
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(order_id) DO UPDATE SET
+                        cumulative_qty = excluded.cumulative_qty,
+                        cumulative_value = excluded.cumulative_value,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        order_id,
+                        trade_id,
+                        filled_qty,
+                        cumulative_value,
+                    ),
+                )
+
             conn.commit()
-            return cursor.rowcount == 1
+            return True
 
     def close(self):
         pass

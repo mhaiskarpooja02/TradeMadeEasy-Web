@@ -348,6 +348,8 @@ class DailyScanner:
         watchlist_symbols = {
             self._normalize_symbol(row["symbol"])
             for row in watchlist_rows
+            if str(row.get("status") or "").strip().upper()
+            in {"WATCH", "TRIGGERED"}
         }
 
         logger.info(
