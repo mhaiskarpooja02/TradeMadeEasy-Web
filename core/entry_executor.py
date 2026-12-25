@@ -36,7 +36,13 @@ class EntryExecutor:
         self.angel_client = angel_client
         self.symbol_resolver = symbol_resolver
 
-    def execute(self, trade_id, paper_fill_price=None):
+    def execute(
+        self,
+        trade_id,
+        paper_fill_price=None,
+        *,
+        paper_only=False,
+    ):
         trade = self.trade_repo.fetch_by_id(trade_id)
 
         if not trade:
@@ -46,6 +52,12 @@ class EntryExecutor:
             return self._result(
                 False,
                 "Only READY trades can be submitted.",
+            )
+
+        if paper_only and not trading_config.PAPER_TRADE:
+            return self._result(
+                False,
+                "This entry attempt requires PAPER trading mode.",
             )
 
         try:
@@ -69,11 +81,10 @@ class EntryExecutor:
         except (TypeError, ValueError) as exc:
             return self._result(False, str(exc))
 
-        for order in self.order_repo.fetch_by_trade(trade_id):
+        for order in self._fetch_trade_orders(trade_id):
             if (
                 str(order.get("leg_type", "")).upper() == self.LEG_TYPE
-                and str(order.get("status", "")).upper()
-                in self.ACTIVE_ORDER_STATUSES
+                and self._is_active_or_filled_terminal(order)
             ):
                 return self._result(
                     False,
@@ -149,30 +160,13 @@ class EntryExecutor:
         }
 
         try:
-            order_id = self.order_repo.create_order(order)
-
             if not self.trade_repo.promote_if_ready(trade_id):
-                self.order_repo.update_order_status(
-                    order_id,
-                    "CANCELLED",
-                    rejection_reason="Trade was no longer READY.",
-                )
-
-                self._record_audit(
-                    trade_id,
-                    trade,
-                    qty,
-                    side,
-                    broker_order_id,
-                    "CANCELLED",
-                    order,
-                    "PAPER",
-                )
-
                 return self._result(
                     False,
                     "Trade could not be moved to ENTRY_IN_PROGRESS.",
                 )
+
+            order_id = self.order_repo.create_order(order)
 
             self._record_audit(
                 trade_id,
@@ -211,7 +205,100 @@ class EntryExecutor:
                 "PAPER entry execution failed: %s",
                 trade_id,
             )
+            self._restore_ready_after_unsubmitted_paper_entry(
+                trade_id,
+                broker_order_id,
+            )
             return self._result(False, str(exc))
+
+    @classmethod
+    def _is_active_or_filled_terminal(cls, order):
+        status = str(order.get("status") or "").strip().upper()
+        if status in cls.ACTIVE_ORDER_STATUSES:
+            return True
+        if status not in {"CANCELLED", "REJECTED"}:
+            return True
+        try:
+            filled_qty = int(order.get("filled_qty") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return True
+        return filled_qty > 0
+
+    def _restore_ready_after_unsubmitted_paper_entry(
+        self,
+        trade_id,
+        broker_order_id,
+    ):
+        try:
+            orders = self._fetch_trade_orders(trade_id)
+        except Exception:
+            logger.exception(
+                "Could not verify PAPER entry persistence for trade %s; "
+                "leaving it ENTRY_IN_PROGRESS.",
+                trade_id,
+            )
+            return False
+
+        for order in orders:
+            if str(order.get("leg_type") or "").upper() != self.LEG_TYPE:
+                continue
+
+            existing_broker_id = str(
+                order.get("broker_order_id") or ""
+            ).strip()
+            if (
+                existing_broker_id == broker_order_id
+                or self._is_active_or_filled_terminal(order)
+            ):
+                logger.error(
+                    "PAPER entry outcome is ambiguous for trade %s; "
+                    "order %s remains under reconciliation.",
+                    trade_id,
+                    order.get("id"),
+                )
+                return False
+
+        restore = getattr(
+            self.trade_repo,
+            "restore_ready_if_entry_in_progress",
+            None,
+        )
+        if not callable(restore):
+            logger.error(
+                "Cannot safely restore trade %s after PAPER entry failure; "
+                "repository does not support a conditional restore.",
+                trade_id,
+            )
+            return False
+
+        try:
+            return bool(restore(trade_id))
+        except Exception:
+            logger.exception(
+                "Could not safely restore trade %s after PAPER entry failure.",
+                trade_id,
+            )
+            return False
+
+    def _fetch_trade_orders(self, trade_id):
+        orders = self.order_repo.fetch_by_trade(trade_id)
+        if not isinstance(orders, (list, tuple)):
+            raise RuntimeError(
+                "Could not verify existing orders for this trade."
+            )
+
+        normalized = []
+        for order in orders:
+            if isinstance(order, dict):
+                normalized.append(order)
+                continue
+            try:
+                normalized.append(dict(order))
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    "An existing trade order could not be verified."
+                ) from exc
+        return normalized
 
     def _execute_live(self, trade_id, trade, symbol, side, qty):
         if not self.angel_client or not self.angel_client.is_connected():

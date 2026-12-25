@@ -11,6 +11,7 @@ from fastapi.templating import Jinja2Templates
 
 from web.scheduler_control import scheduler_controller
 from web.scan_control import scan_controller
+from web.monitor_control import monitor_controller
 
 from utils.logger import get_logger
 
@@ -20,6 +21,7 @@ from repositories.trade_repository import TradeRepository
 from repositories.order_repository import OrderRepository
 from repositories.settings_repository import SettingsRepository
 from repositories.trade_history_repository import TradeHistoryRepository
+from repositories.stock_repository import StockRepository
 
 from providers.nse_quote_provider import NSEQuoteProvider
 
@@ -27,6 +29,7 @@ from core.entry_executor import EntryExecutor
 from core.trade_finalizer import TradeFinalizer
 from core.order_reconciler import OrderReconciler
 from core.watchlist_entry_service import WatchlistEntryService
+from core.watchlist_cleanup_service import WatchlistCleanupService
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -307,14 +310,41 @@ async def trade_monitor_page(request: Request):
         ORDER BY id DESC
         """
     )
+    ready_trades = db_rows(
+        "tradefriend_trades.db",
+        """
+        SELECT id, symbol, side,
+               COALESCE(planned_entry, entry) AS planned_entry, status
+        FROM tradefriend_trades
+        WHERE UPPER(status) = 'READY'
+        ORDER BY id DESC
+        """
+    )
     return render(
         request,
         "trade_monitor.html",
         "trade-monitor",
         "Trade Monitor",
-        "PAPER monitoring controls are not yet available",
+        "Independent PAPER monitoring for READY entries and open positions",
         active_trades=active_trades,
+        ready_trades=ready_trades,
+        monitor_status=monitor_controller.status(),
     )
+
+
+@app.get("/api/trade-monitor/status")
+async def trade_monitor_status():
+    return monitor_controller.status()
+
+
+@app.post("/api/trade-monitor/start")
+async def trade_monitor_start():
+    return monitor_controller.start()
+
+
+@app.post("/api/trade-monitor/stop")
+async def trade_monitor_stop():
+    return monitor_controller.stop()
 
 
 # ---------------------------------------------------------
@@ -365,7 +395,7 @@ async def trade_history(request: Request):
     )
 
     return render(
-        request, "data_table.html", "history",
+        request, "data_table.html", "trade-history",
         "Trade History", "Historical trade records",
         columns=[
             "id", "symbol", "entry", "exit_price", "qty",
@@ -445,7 +475,7 @@ async def order_history(request: Request):
         row["symbol"] = symbol_by_trade_id.get(row.get("trade_id")) or ""
 
     return render(
-        request, "data_table.html", "orders",
+        request, "data_table.html", "order-history",
         "Order History", "Historical application order records",
         columns=[
             "id", "trade_id", "symbol", "broker", "broker_order_id",
@@ -761,5 +791,98 @@ def evaluate_watchlist_entries():
                 except Exception:
                     logger.exception(
                         "WATCHLIST ENTRY API | Repository close failed: %s",
+                        type(repository).__name__,
+                    )
+
+
+def _watchlist_cleanup_service():
+    repositories = []
+    try:
+        for repository_type in (
+            WatchlistRepository,
+            SwingPlanRepository,
+            TradeRepository,
+            OrderRepository,
+            StockRepository,
+        ):
+            repositories.append(repository_type())
+        service = WatchlistCleanupService(
+            watchlist_repo=repositories[0],
+            swing_plan_repo=repositories[1],
+            trade_repo=repositories[2],
+            order_repo=repositories[3],
+            stock_repo=repositories[4],
+            quote_provider=NSEQuoteProvider(),
+        )
+        return service, repositories
+    except Exception:
+        for repository in repositories:
+            close_method = getattr(repository, "close", None)
+            if callable(close_method):
+                try:
+                    close_method()
+                except Exception:
+                    logger.exception(
+                        "WATCHLIST CLEANUP API | Repository close failed: %s",
+                        type(repository).__name__,
+                    )
+        raise
+
+
+@app.post("/api/watchlist/cleanup/preview")
+def preview_watchlist_cleanup():
+    repositories = []
+    try:
+        service, repositories = _watchlist_cleanup_service()
+        return service.preview()
+    except Exception:
+        logger.exception("WATCHLIST CLEANUP API | Preview failed.")
+        raise HTTPException(
+            status_code=500,
+            detail="Watchlist cleanup preview failed. Check application logs.",
+        )
+    finally:
+        for repository in repositories:
+            close_method = getattr(repository, "close", None)
+            if callable(close_method):
+                try:
+                    close_method()
+                except Exception:
+                    logger.exception(
+                        "WATCHLIST CLEANUP API | Repository close failed: %s",
+                        type(repository).__name__,
+                    )
+
+
+@app.post("/api/watchlist/cleanup/confirm")
+async def confirm_watchlist_cleanup(request: Request):
+    repositories = []
+    try:
+        payload = await request.json()
+        candidates = payload.get("candidates") if isinstance(payload, dict) else None
+        if not isinstance(candidates, list):
+            raise HTTPException(
+                status_code=400,
+                detail="A preview candidate list is required.",
+            )
+        service, repositories = _watchlist_cleanup_service()
+        return service.confirm(candidates)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("WATCHLIST CLEANUP API | Confirmation failed.")
+        raise HTTPException(
+            status_code=500,
+            detail="Watchlist cleanup confirmation failed. Check application logs.",
+        )
+    finally:
+        for repository in repositories:
+            close_method = getattr(repository, "close", None)
+            if callable(close_method):
+                try:
+                    close_method()
+                except Exception:
+                    logger.exception(
+                        "WATCHLIST CLEANUP API | Repository close failed: %s",
                         type(repository).__name__,
                     )

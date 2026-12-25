@@ -90,7 +90,7 @@ class ScanReportGenerator:
         generated_path = PDFBase().build(
             filename=filename,
             title="TradeMadeEasy — Daily Scan Report",
-            subtitle=f"{scan_date} | NSE | First 100 active stocks",
+            subtitle=f"{scan_date} | NSE | Eligible active Nifty 500 stocks",
             summary_metrics=metrics,
             summary_details=details,
             headers=[

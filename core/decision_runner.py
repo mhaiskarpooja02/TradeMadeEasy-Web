@@ -110,7 +110,12 @@ class DecisionRunner:
             symbol,
             include_ready=False,
         ):
-            return False, "An active trade already exists"
+            return (
+                False,
+                "An active trade already exists",
+                False,
+                None,
+            )
 
         trade.update({
             "symbol": symbol,
@@ -122,44 +127,116 @@ class DecisionRunner:
             "status": "READY",
         })
 
+        linked_trades = self.trade_repo.fetch_by_swing_plan_id(plan["id"])
+        if linked_trades:
+            if len(linked_trades) != 1:
+                return (
+                    False,
+                    "Multiple trades are already linked to this plan",
+                    False,
+                    None,
+                )
+            existing = linked_trades[0]
+            existing_symbol = str(
+                existing.get("symbol") or ""
+            ).strip().upper()
+            existing_status = str(
+                existing.get("status") or ""
+            ).strip().upper()
+            if (
+                existing_symbol != symbol
+                or existing_status not in {
+                    "READY", "ENTRY_IN_PROGRESS", "OPEN", "PARTIAL"
+                }
+            ):
+                return (
+                    False,
+                    "An incompatible trade is already linked to this plan",
+                    False,
+                    existing.get("id"),
+                )
+            return (
+                True,
+                "Existing trade is already linked to this plan",
+                False,
+                existing.get("id"),
+            )
+
         existing_ready = self.trade_repo.fetch_ready_by_symbol(
             symbol
         )
 
         if existing_ready:
-            old_entry = float(
-                existing_ready.get("planned_entry")
-                or existing_ready.get("entry")
-                or 0
-            )
-
-            new_entry = float(trade["entry"])
-
-            # For BUY trades, a lower entry is preferable.
-            if old_entry > 0 and new_entry >= old_entry:
+            if str(existing_ready.get("swing_plan_id")) == str(plan["id"]):
                 return (
                     True,
-                    "Existing READY trade has a better entry",
+                    "Existing READY trade is linked to this plan",
+                    False,
+                    existing_ready.get("id"),
                 )
-
-            updated = self.trade_repo.update_ready_trade(
-                existing_ready["id"],
-                trade,
+            return (
+                False,
+                "An existing READY trade is linked to another plan",
+                False,
+                existing_ready.get("id"),
             )
 
-            if not updated:
-                return False, "Could not update existing READY trade"
+        created = self.trade_repo.create_ready_trade_for_plan(trade)
+        if not created:
+            return (
+                False,
+                "An active trade already exists for this symbol",
+                False,
+                None,
+            )
+        created_status = str(
+            created.get("status") or ""
+        ).strip().upper()
+        if created_status not in {
+            "READY", "ENTRY_IN_PROGRESS", "OPEN", "PARTIAL"
+        }:
+            return (
+                False,
+                "The plan is linked to a trade that is not active",
+                False,
+                created.get("trade_id"),
+            )
+        return (
+            True,
+            (
+                "READY trade created"
+                if created.get("created")
+                else "Existing READY trade is linked to this plan"
+            ),
+            bool(created.get("created")),
+            created.get("trade_id"),
+        )
 
-            return True, "Existing READY trade updated"
+    def _linked_trade_for_plan(self, plan):
+        trades = self.trade_repo.fetch_by_swing_plan_id(plan["id"])
+        if len(trades) > 1:
+            raise RuntimeError(
+                "Multiple trades are linked to this swing plan."
+            )
+        if not trades:
+            raise RuntimeError("An approved plan has no linked trade.")
 
-        trade_id = self.trade_repo.save_trade(trade)
+        trade = trades[0]
+        if str(trade.get("symbol") or "").strip().upper() != str(
+            plan.get("symbol") or ""
+        ).strip().upper():
+            raise RuntimeError(
+                "Linked trade symbol does not match its swing plan."
+            )
+        if str(trade.get("status") or "").strip().upper() not in {
+            "READY", "ENTRY_IN_PROGRESS", "OPEN", "PARTIAL"
+        }:
+            raise RuntimeError(
+                "Linked trade is not in an active lifecycle status."
+            )
+        return trade
 
-        if not trade_id:
-            return False, "Could not create READY trade"
-
-        return True, "READY trade created"
-
-    def run(self):
+    def run(self, plan_ids=None):
         today = date.today().isoformat()
         counts = {
             "processed": 0,
@@ -167,8 +244,11 @@ class DecisionRunner:
             "held": 0,
             "rejected": 0,
             "failed": 0,
+            "skipped": 0,
+            "ready_trades_created": 0,
         }
         errors = []
+        results = []
 
         logger.info(
             "DecisionRunner started | date=%s | time=%s",
@@ -177,39 +257,240 @@ class DecisionRunner:
         )
 
         try:
-            # Expire old plans before evaluating refreshable plans.
-            self.swing_plan_repo.expire_old_plans(today)
+            if plan_ids is None:
+                self.swing_plan_repo.expire_old_plans(today)
+                plans = self.swing_plan_repo.fetch_active_plans()
+            else:
+                normalized_plan_ids = []
+                for plan_id in plan_ids:
+                    try:
+                        normalized_plan_id = int(plan_id)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise ValueError(
+                            "Decision plan IDs must be positive integers."
+                        ) from exc
+                    if normalized_plan_id <= 0:
+                        raise ValueError(
+                            "Decision plan IDs must be positive integers."
+                        )
+                    normalized_plan_ids.append(normalized_plan_id)
 
-            plans = self.swing_plan_repo.fetch_active_plans()
+                if len(set(normalized_plan_ids)) != len(normalized_plan_ids):
+                    raise ValueError("Decision plan IDs must be unique.")
+
+                plans = self.swing_plan_repo.fetch_by_ids(
+                    normalized_plan_ids
+                )
+                if len(plans) != len(normalized_plan_ids):
+                    found_ids = {int(plan["id"]) for plan in plans}
+                    missing_ids = [
+                        plan_id for plan_id in normalized_plan_ids
+                        if plan_id not in found_ids
+                    ]
+                    raise RuntimeError(
+                        "Persisted qualified swing plans could not be "
+                        f"retrieved: {missing_ids}"
+                    )
+
+                eligible_expiry_ids = [
+                    plan["id"] for plan in plans
+                    if str(
+                        plan.get("watchlist_status") or ""
+                    ).strip().upper() != "ARCHIVED"
+                ]
+                self.swing_plan_repo.expire_old_plans(
+                    today,
+                    plan_ids=eligible_expiry_ids,
+                )
+                plans = self.swing_plan_repo.fetch_by_ids(
+                    normalized_plan_ids
+                )
 
             if not plans:
                 logger.info("No PLANNED or HOLD plans found")
                 self._generate_reports(today)
-                return {"status": "COMPLETED", **counts, "errors": errors}
+                return {
+                    "status": "COMPLETED",
+                    **counts,
+                    "errors": errors,
+                    "results": results,
+                }
 
-            for row in plans:
-                plan = dict(row)
+            for plan in plans:
                 symbol = plan.get("symbol", "")
+                plan_id = plan.get("id")
                 counts["processed"] += 1
 
+                watchlist_status = str(
+                    plan.get("watchlist_status") or ""
+                ).strip().upper()
+                plan_status = str(
+                    plan.get("status") or ""
+                ).strip().upper()
+
+                if watchlist_status == "ARCHIVED":
+                    counts["skipped"] += 1
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "SKIPPED",
+                        "status": "SKIPPED",
+                        "reason": "Archived Watchlist records are not processed.",
+                    })
+                    continue
+
+                if not watchlist_status:
+                    counts["failed"] += 1
+                    reason = "No associated Watchlist record was found."
+                    errors.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "error": reason,
+                    })
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "FAILED",
+                        "status": "FAILED",
+                        "reason": reason,
+                    })
+                    continue
+
+                if plan_status in {"APPROVED", "TRIGGERED"}:
+                    try:
+                        trade = self._linked_trade_for_plan(plan)
+                        if plan_status == "APPROVED":
+                            transitioned = (
+                                self.swing_plan_repo
+                                .mark_decision_and_watchlist(
+                                    plan_id,
+                                    symbol,
+                                    PlanStatus.APPROVED,
+                                    "Existing approved trade was retained.",
+                                )
+                            )
+                            if not transitioned:
+                                raise RuntimeError(
+                                    "Approved plan could not be synchronized "
+                                    "with its Watchlist record."
+                                )
+                        counts["approved"] += 1
+                        results.append({
+                            "plan_id": plan_id,
+                            "symbol": symbol,
+                            "decision": "APPROVED",
+                            "status": "APPROVED",
+                            "trade_id": trade.get("id"),
+                            "trade_created": False,
+                            "reason": "Existing approved trade was retained.",
+                        })
+                    except Exception as exc:
+                        counts["failed"] += 1
+                        errors.append({
+                            "plan_id": plan_id,
+                            "symbol": symbol,
+                            "error": str(exc),
+                        })
+                        results.append({
+                            "plan_id": plan_id,
+                            "symbol": symbol,
+                            "decision": "FAILED",
+                            "status": "FAILED",
+                            "reason": str(exc),
+                        })
+                    continue
+
+                if plan_status == "REJECTED":
+                    counts["rejected"] += 1
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "REJECTED",
+                        "status": "REJECTED",
+                        "reason": "Existing rejection was retained.",
+                    })
+                    continue
+
+                if plan_status == "EXPIRED":
+                    counts["skipped"] += 1
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "SKIPPED",
+                        "status": "EXPIRED",
+                        "reason": "Swing plan has expired.",
+                    })
+                    continue
+
+                if plan_status not in {"PLANNED", "HOLD"}:
+                    counts["skipped"] += 1
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "SKIPPED",
+                        "status": plan_status or "UNKNOWN",
+                        "reason": (
+                            "Swing plan is not in a refreshable decision state."
+                        ),
+                    })
+                    continue
+
                 try:
+                    linked_trades = self.trade_repo.fetch_by_swing_plan_id(
+                        plan_id
+                    )
+                    if linked_trades:
+                        existing_trade = self._linked_trade_for_plan(plan)
+                        if not self.swing_plan_repo.mark_decision_and_watchlist(
+                            plan_id,
+                            symbol,
+                            PlanStatus.APPROVED,
+                            "Existing trade was synchronized with its swing plan.",
+                        ):
+                            raise RuntimeError(
+                                "Existing trade could not be synchronized "
+                                "with its swing plan."
+                            )
+                        counts["approved"] += 1
+                        results.append({
+                            "plan_id": plan_id,
+                            "symbol": symbol,
+                            "decision": "APPROVED",
+                            "status": "APPROVED",
+                            "trade_id": existing_trade.get("id"),
+                            "trade_created": False,
+                            "reason": (
+                                "Existing trade was synchronized with its "
+                                "swing plan."
+                            ),
+                        })
+                        continue
+
                     result = self.engine.evaluate(plan)
 
                     decision = result.get("decision")
                     reason = result.get("reason", "")
 
                     if decision == PlanStatus.APPROVED:
-                        success, message = self._approve_trade(
+                        success, message, created, trade_id = self._approve_trade(
                             plan,
                             result["trade"],
                         )
 
                         if success:
-                            counts["approved"] += 1
-                            self.swing_plan_repo.mark_decision(
-                                plan["id"],
+                            if not self.swing_plan_repo.mark_decision_and_watchlist(
+                                plan_id,
+                                symbol,
                                 PlanStatus.APPROVED,
-                            )
+                                message,
+                            ):
+                                raise RuntimeError(
+                                    "Approved trade could not be synchronized "
+                                    "with its swing plan and Watchlist."
+                                )
+                            counts["approved"] += 1
+                            if created:
+                                counts["ready_trades_created"] += 1
 
                             self._add_report(
                                 plan,
@@ -222,19 +503,41 @@ class DecisionRunner:
                                 symbol,
                                 message,
                             )
+                            results.append({
+                                "plan_id": plan_id,
+                                "symbol": symbol,
+                                "decision": "APPROVED",
+                                "status": "APPROVED",
+                                "trade_id": trade_id,
+                                "trade_created": created,
+                                "reason": message,
+                            })
 
                         else:
-                            counts["held"] += 1
-                            self.swing_plan_repo.mark_decision(
-                                plan["id"],
+                            if not self.swing_plan_repo.mark_decision_and_watchlist(
+                                plan_id,
+                                symbol,
                                 PlanStatus.HOLD,
-                            )
+                                message,
+                            ):
+                                raise RuntimeError(
+                                    "Plan could not be held after trade "
+                                    "eligibility failed."
+                                )
+                            counts["held"] += 1
 
                             self._add_report(
                                 plan,
                                 "SKIPPED",
                                 message,
                             )
+                            results.append({
+                                "plan_id": plan_id,
+                                "symbol": symbol,
+                                "decision": "HOLD",
+                                "status": "HOLD",
+                                "reason": message,
+                            })
 
                             logger.warning(
                                 "%s | HOLD | %s",
@@ -243,17 +546,29 @@ class DecisionRunner:
                             )
 
                     elif decision == PlanStatus.HOLD:
-                        counts["held"] += 1
-                        self.swing_plan_repo.mark_decision(
-                            plan["id"],
+                        if not self.swing_plan_repo.mark_decision_and_watchlist(
+                            plan_id,
+                            symbol,
                             PlanStatus.HOLD,
-                        )
+                            reason,
+                        ):
+                            raise RuntimeError(
+                                "Swing plan could not be moved to HOLD."
+                            )
+                        counts["held"] += 1
 
                         self._add_report(
                             plan,
                             "SKIPPED",
                             f"HOLD: {reason}",
                         )
+                        results.append({
+                            "plan_id": plan_id,
+                            "symbol": symbol,
+                            "decision": "HOLD",
+                            "status": "HOLD",
+                            "reason": reason,
+                        })
 
                         logger.info(
                             "%s | HOLD | %s",
@@ -269,17 +584,29 @@ class DecisionRunner:
                             strategy == "Upper Band Expansion"
                             or protected
                         ):
-                            counts["held"] += 1
-                            self.swing_plan_repo.mark_decision(
-                                plan["id"],
+                            if not self.swing_plan_repo.mark_decision_and_watchlist(
+                                plan_id,
+                                symbol,
                                 PlanStatus.HOLD,
-                            )
+                                f"HOLD (Protected): {reason}",
+                            ):
+                                raise RuntimeError(
+                                    "Protected plan could not be moved to HOLD."
+                                )
+                            counts["held"] += 1
 
                             self._add_report(
                                 plan,
                                 "SKIPPED",
                                 f"HOLD (Protected): {reason}",
                             )
+                            results.append({
+                                "plan_id": plan_id,
+                                "symbol": symbol,
+                                "decision": "HOLD",
+                                "status": "HOLD",
+                                "reason": f"HOLD (Protected): {reason}",
+                            })
 
                             logger.info(
                                 "%s | HOLD (Protected)",
@@ -287,17 +614,29 @@ class DecisionRunner:
                             )
 
                         else:
-                            counts["rejected"] += 1
-                            self.swing_plan_repo.mark_decision(
-                                plan["id"],
+                            if not self.swing_plan_repo.mark_decision_and_watchlist(
+                                plan_id,
+                                symbol,
                                 PlanStatus.REJECTED,
-                            )
+                                reason,
+                            ):
+                                raise RuntimeError(
+                                    "Swing plan could not be rejected."
+                                )
+                            counts["rejected"] += 1
 
                             self._add_report(
                                 plan,
                                 "REJECTED",
                                 reason,
                             )
+                            results.append({
+                                "plan_id": plan_id,
+                                "symbol": symbol,
+                                "decision": "REJECTED",
+                                "status": "REJECTED",
+                                "reason": reason,
+                            })
 
                             logger.info(
                                 "%s | REJECTED | %s",
@@ -306,36 +645,67 @@ class DecisionRunner:
                             )
 
                     else:
-                        counts["held"] += 1
-                        self.swing_plan_repo.mark_decision(
-                            plan["id"],
+                        if not self.swing_plan_repo.mark_decision_and_watchlist(
+                            plan_id,
+                            symbol,
                             PlanStatus.HOLD,
-                        )
+                            f"Unexpected decision: {decision}",
+                        ):
+                            raise RuntimeError(
+                                "Unexpected decision could not be held."
+                            )
+                        counts["held"] += 1
 
                         self._add_report(
                             plan,
                             "SKIPPED",
                             f"Unexpected decision: {decision}",
                         )
+                        results.append({
+                            "plan_id": plan_id,
+                            "symbol": symbol,
+                            "decision": "HOLD",
+                            "status": "HOLD",
+                            "reason": f"Unexpected decision: {decision}",
+                        })
 
                 except Exception as exc:
                     counts["failed"] += 1
-                    errors.append({"symbol": symbol, "error": str(exc)})
+                    errors.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "error": str(exc),
+                    })
                     logger.exception(
                         "Decision failed for %s",
                         symbol,
                     )
 
-                    self.swing_plan_repo.mark_decision(
-                        plan["id"],
-                        PlanStatus.HOLD,
-                    )
+                    try:
+                        self.swing_plan_repo.mark_decision_and_watchlist(
+                            plan_id,
+                            symbol,
+                            PlanStatus.HOLD,
+                            f"SYSTEM_ERROR: {exc}",
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not persist HOLD recovery for plan %s",
+                            plan_id,
+                        )
 
                     self._add_report(
                         plan,
                         "SKIPPED",
                         f"SYSTEM_ERROR: {exc}",
                     )
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "FAILED",
+                        "status": "FAILED",
+                        "reason": str(exc),
+                    })
 
                 if REQUEST_DELAY_SEC > 0:
                     time.sleep(REQUEST_DELAY_SEC)
@@ -347,6 +717,7 @@ class DecisionRunner:
                 "status": "PARTIAL" if counts["failed"] else "COMPLETED",
                 **counts,
                 "errors": errors,
+                "results": results,
             }
 
         finally:

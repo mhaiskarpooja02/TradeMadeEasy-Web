@@ -3,7 +3,6 @@ import logging
 import math
 
 from config.trading_config import (
-    MIN_SCAN_CONFIDENCE,
     DISABLE_NEW_TRADES,
 )
 from repositories.settings_repository import SettingsRepository
@@ -93,11 +92,6 @@ class DecisionEngine:
             if not 0 <= confidence <= 10:
                 return self._reject(
                     "Confidence must be between 0 and 10"
-                )
-
-            if confidence < MIN_SCAN_CONFIDENCE:
-                return self._reject(
-                    f"Confidence below minimum: {confidence}"
                 )
 
             # Actual active trades must block duplicate entries.

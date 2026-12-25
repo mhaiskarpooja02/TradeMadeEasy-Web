@@ -2,6 +2,7 @@
 import sqlite3
 
 from config.paths import ALGO_DB
+from repositories.watchlist_schema import ensure_watchlist_decision_columns
 from utils.logger import get_logger
 
 
@@ -22,6 +23,7 @@ class WatchlistRepository:
         self.connection.execute("PRAGMA busy_timeout = 5000")
 
         self._validate_table()
+        self._ensure_decision_columns()
 
         logger.info(
             "WATCHLIST REPOSITORY | Initialized | DB=%s",
@@ -47,6 +49,10 @@ class WatchlistRepository:
             "WATCHLIST REPOSITORY | Table validated | Table=%s",
             self.TABLE,
         )
+
+    def _ensure_decision_columns(self):
+        with self.connection:
+            ensure_watchlist_decision_columns(self.connection)
 
     def upsert(self, symbol, strategy, bias, score):
         symbol = str(symbol).strip().upper()
@@ -78,8 +84,9 @@ class WatchlistRepository:
                         score = excluded.score,
                         scanned_on = CURRENT_TIMESTAMP,
                         status = CASE
-                            WHEN tradefriend_watchlist.status = 'TRIGGERED'
-                            THEN 'TRIGGERED'
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 IN ('APPROVED', 'ARCHIVED')
+                            THEN tradefriend_watchlist.status
                             ELSE 'WATCH'
                         END
                     """,
@@ -153,13 +160,13 @@ class WatchlistRepository:
             """
             SELECT symbol
             FROM tradefriend_watchlist
-            WHERE status = 'WATCH'
+            WHERE UPPER(COALESCE(status, '')) IN ('WATCH', 'APPROVED')
             ORDER BY score DESC
             """
         ).fetchall()
 
         logger.info(
-            "WATCHLIST REPOSITORY | WATCH symbols fetched | Count=%s",
+            "WATCHLIST REPOSITORY | Active opportunity symbols fetched | Count=%s",
             len(rows),
         )
 
@@ -170,14 +177,15 @@ class WatchlistRepository:
             cursor = self.connection.execute(
                 """
                 UPDATE tradefriend_watchlist
-                SET status = 'TRIGGERED'
+                SET status = 'APPROVED'
                 WHERE symbol = ?
+                  AND UPPER(COALESCE(status, '')) != 'ARCHIVED'
                 """,
                 (symbol,),
             )
 
         logger.info(
-            "WATCHLIST REPOSITORY | Mark triggered | "
+            "WATCHLIST REPOSITORY | Mark approved | "
             "Symbol=%s | Updated=%s",
             symbol,
             cursor.rowcount > 0,
@@ -185,24 +193,46 @@ class WatchlistRepository:
 
         return cursor.rowcount > 0
 
-    def delete_untriggered_older_than(self, cutoff):
+    def fetch_by_symbol(self, symbol):
+        normalized_symbol = str(symbol or "").strip().upper()
+        row = self.connection.execute(
+            """
+            SELECT *
+            FROM tradefriend_watchlist
+            WHERE UPPER(symbol) = ?
+            """,
+            (normalized_symbol,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def delete_if_unchanged(
+        self,
+        symbol,
+        status,
+        scanned_on,
+        decision_at,
+        decision_reason,
+    ):
+        query = """
+            DELETE FROM tradefriend_watchlist
+            WHERE UPPER(symbol) = ?
+              AND UPPER(COALESCE(status, '')) = ?
+              AND scanned_on IS ?
+              AND decision_at IS ?
+              AND decision_reason IS ?
+        """
         with self.connection:
             cursor = self.connection.execute(
-                """
-                DELETE FROM tradefriend_watchlist
-                WHERE status != 'TRIGGERED'
-                  AND scanned_on < ?
-                """,
-                (cutoff,),
+                query,
+                (
+                    str(symbol or "").strip().upper(),
+                    str(status or "").strip().upper(),
+                    scanned_on,
+                    decision_at,
+                    decision_reason,
+                ),
             )
-
-        logger.info(
-            "WATCHLIST REPOSITORY | Old untriggered entries deleted | "
-            "Count=%s",
-            cursor.rowcount,
-        )
-
-        return cursor.rowcount
+        return cursor.rowcount == 1
 
     def reset_all(self):
         with self.connection:

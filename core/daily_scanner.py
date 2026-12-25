@@ -302,26 +302,28 @@ class DailyScanner:
     def _read_scan_universe(self):
 
         logger.info(
-            "DAILY SCAN | STEP 1 | Reading active stocks from database."
+            "DAILY SCAN | STEP 1 | Reading active Nifty 500 stocks."
         )
 
-        active_stocks = self.stock_repo.get_active_symbols()
+        active_stocks = self.stock_repo.get_active_nifty500_symbols()
 
         if active_stocks is None:
             raise RuntimeError(
-                "StockRepository.get_active_symbols() returned None."
+                "StockRepository.get_active_nifty500_symbols() "
+                "returned None."
             )
 
         logger.info(
-            "DAILY SCAN | STEP 1 | Database returned %s active stocks.",
+            "DAILY SCAN | STEP 1 | Database returned %s active "
+            "Nifty 500 stocks.",
             len(active_stocks),
         )
 
-        # The first 100 are selected BEFORE watchlist/trade exclusions.
-        stocks = active_stocks[:100]
+        stocks = active_stocks
 
         logger.info(
-            "DAILY SCAN | STEP 1 | Selected first %s stocks for scanning.",
+            "DAILY SCAN | STEP 1 | Selected all %s active Nifty 500 "
+            "stocks for scanning.",
             len(stocks),
         )
 
@@ -349,7 +351,7 @@ class DailyScanner:
             self._normalize_symbol(row["symbol"])
             for row in watchlist_rows
             if str(row.get("status") or "").strip().upper()
-            in {"WATCH", "TRIGGERED"}
+            in {"WATCH", "APPROVED"}
         }
 
         logger.info(
@@ -500,7 +502,7 @@ class DailyScanner:
             # STEP 0: Initialize market-data provider.
             self._initialize_market_data_provider()
 
-            # STEP 1: Read first 100 active stocks from database.
+            # STEP 1: Read all active Nifty 500 constituents.
             stocks = self._read_scan_universe()
 
             # STEP 2 and 3: Read watchlist and active trades.

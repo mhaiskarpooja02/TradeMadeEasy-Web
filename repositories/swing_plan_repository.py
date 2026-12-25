@@ -2,6 +2,7 @@
 import sqlite3
 
 from config.paths import ALGO_DB
+from repositories.watchlist_schema import ensure_watchlist_decision_columns
 from utils.logger import get_logger
 
 
@@ -26,6 +27,8 @@ class SwingPlanRepository:
 
         self._validate_table()
         self._ensure_atr_column()
+        with self.connection:
+            ensure_watchlist_decision_columns(self.connection)
 
         logger.info(
             "SWING PLAN REPOSITORY | Initialized | DB=%s",
@@ -249,11 +252,13 @@ class SwingPlanRepository:
             """
             SELECT
                 p.*,
-                COALESCE(w.score, 0) AS confidence
+                COALESCE(w.score, 0) AS confidence,
+                w.status AS watchlist_status
             FROM swing_trade_plans p
             LEFT JOIN tradefriend_watchlist w
                 ON UPPER(w.symbol) = UPPER(p.symbol)
             WHERE p.status IN (?, ?)
+              AND UPPER(COALESCE(w.status, '')) != 'ARCHIVED'
             ORDER BY p.created_on DESC
             """,
             self.REFRESHABLE_STATUSES,
@@ -266,10 +271,83 @@ class SwingPlanRepository:
 
         return [dict(row) for row in rows]
 
+    def fetch_by_ids(self, plan_ids):
+        normalized_ids = []
+        for plan_id in plan_ids:
+            try:
+                normalized_id = int(plan_id)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("Swing plan IDs must be integers.") from exc
+            if normalized_id <= 0:
+                raise ValueError("Swing plan IDs must be positive.")
+            normalized_ids.append(normalized_id)
+
+        if len(set(normalized_ids)) != len(normalized_ids):
+            raise ValueError("Swing plan IDs must be unique.")
+        if not normalized_ids:
+            return []
+
+        placeholders = ",".join("?" for _ in normalized_ids)
+        rows = self.connection.execute(
+            f"""
+            SELECT
+                p.*,
+                COALESCE(w.score, 0) AS confidence,
+                w.status AS watchlist_status
+            FROM swing_trade_plans p
+            LEFT JOIN tradefriend_watchlist w
+                ON UPPER(w.symbol) = UPPER(p.symbol)
+            WHERE p.id IN ({placeholders})
+            ORDER BY p.id
+            """,
+            normalized_ids,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def fetch_latest_entry_plan_by_symbol(self, symbol):
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            return None
+
+        row = self.connection.execute(
+            """
+            SELECT p.*
+            FROM swing_trade_plans p
+            LEFT JOIN tradefriend_watchlist w
+                ON UPPER(w.symbol) = UPPER(p.symbol)
+            WHERE UPPER(p.symbol) = ?
+              AND p.status IN (
+                  'PLANNED', 'HOLD', 'APPROVED', 'TRIGGERED'
+              )
+              AND UPPER(COALESCE(w.status, '')) != 'ARCHIVED'
+            ORDER BY p.id DESC
+            LIMIT 1
+            """,
+            (normalized_symbol,),
+        ).fetchone()
+        return dict(row) if row else None
+
     def fetch_by_id(self, plan_id):
         row = self.connection.execute(
             f"SELECT * FROM {self.TABLE} WHERE id = ?",
             (plan_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def fetch_latest_for_symbol(self, symbol):
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            return None
+
+        row = self.connection.execute(
+            f"""
+            SELECT *
+            FROM {self.TABLE}
+            WHERE UPPER(symbol) = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (normalized_symbol,),
         ).fetchone()
         return dict(row) if row else None
 
@@ -337,6 +415,109 @@ class SwingPlanRepository:
 
         return cursor.rowcount > 0
 
+    def mark_decision_and_watchlist(
+        self,
+        plan_id,
+        symbol,
+        status,
+        reason=None,
+    ):
+        status = str(getattr(status, "value", status)).strip().upper()
+        if status not in {"APPROVED", "HOLD", "REJECTED"}:
+            raise ValueError(f"Unsupported decision status: {status}")
+
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            raise ValueError("A symbol is required for the Watchlist update.")
+
+        watchlist_status = "APPROVED" if status == "APPROVED" else "WATCH"
+        decision_reason = str(reason or "").strip() or None
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            plan = self.connection.execute(
+                f"""
+                SELECT symbol, status
+                FROM {self.TABLE}
+                WHERE id = ?
+                """,
+                (plan_id,),
+            ).fetchone()
+            if plan is None:
+                self.connection.rollback()
+                return False
+            if str(plan["symbol"] or "").strip().upper() != normalized_symbol:
+                raise RuntimeError(
+                    "Swing plan symbol does not match the decision result."
+                )
+
+            current_status = str(plan["status"] or "").strip().upper()
+            if current_status not in {"PLANNED", "HOLD", status}:
+                self.connection.rollback()
+                return False
+
+            if current_status != status:
+                cursor = self.connection.execute(
+                    f"""
+                    UPDATE {self.TABLE}
+                    SET status = ?
+                    WHERE id = ?
+                      AND status IN ('PLANNED', 'HOLD')
+                    """,
+                    (status, plan_id),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "Swing plan status changed during decision update."
+                    )
+
+            watchlist = self.connection.execute(
+                """
+                SELECT status
+                FROM tradefriend_watchlist
+                WHERE UPPER(symbol) = ?
+                """,
+                (normalized_symbol,),
+            ).fetchone()
+            if (
+                watchlist is None
+                or str(watchlist["status"] or "").strip().upper()
+                == "ARCHIVED"
+            ):
+                raise RuntimeError(
+                    "A non-archived Watchlist record is required "
+                    "for the decision transition."
+                )
+
+            self.connection.execute(
+                """
+                UPDATE tradefriend_watchlist
+                SET status = ?,
+                    decision_reason = ?,
+                    decision_at = CASE
+                        WHEN UPPER(COALESCE(status, '')) = 'APPROVED'
+                         AND ? = 'APPROVED'
+                         AND decision_at IS NOT NULL
+                         AND COALESCE(decision_reason, '') = COALESCE(?, '')
+                        THEN decision_at
+                        ELSE CURRENT_TIMESTAMP
+                    END
+                WHERE UPPER(symbol) = ?
+                  AND UPPER(COALESCE(status, '')) != 'ARCHIVED'
+                """,
+                (
+                    watchlist_status,
+                    decision_reason,
+                    watchlist_status,
+                    decision_reason,
+                    normalized_symbol,
+                ),
+            )
+            self.connection.commit()
+            return True
+        except Exception:
+            self.connection.rollback()
+            raise
+
     def mark_triggered(self, plan_id):
         with self.connection:
             cursor = self.connection.execute(
@@ -359,18 +540,33 @@ class SwingPlanRepository:
 
         return cursor.rowcount > 0
 
-    def expire_old_plans(self, today):
-        with self.connection:
-            cursor = self.connection.execute(
-                f"""
+    def expire_old_plans(self, today, plan_ids=None):
+        if plan_ids is None:
+            query = f"""
                 UPDATE {self.TABLE}
                 SET status = 'EXPIRED'
                 WHERE status IN ('PLANNED', 'HOLD', 'APPROVED')
                   AND expiry_date IS NOT NULL
                   AND expiry_date < ?
-                """,
-                (today,),
-            )
+            """
+            parameters = (today,)
+        else:
+            normalized_ids = tuple(dict.fromkeys(int(value) for value in plan_ids))
+            if not normalized_ids:
+                return 0
+            placeholders = ",".join("?" for _ in normalized_ids)
+            query = f"""
+                UPDATE {self.TABLE}
+                SET status = 'EXPIRED'
+                WHERE status IN ('PLANNED', 'HOLD', 'APPROVED')
+                  AND expiry_date IS NOT NULL
+                  AND expiry_date < ?
+                  AND id IN ({placeholders})
+            """
+            parameters = (today, *normalized_ids)
+
+        with self.connection:
+            cursor = self.connection.execute(query, parameters)
 
         logger.info(
             "SWING PLAN REPOSITORY | Expired plans | Count=%s",

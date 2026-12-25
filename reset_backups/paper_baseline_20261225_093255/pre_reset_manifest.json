@@ -1,0 +1,2063 @@
+{
+  "backup_path": "C:\\Project\\TradeMadeEasy_Web\\reset_backups\\paper_baseline_20261225_093255",
+  "databases": [
+    {
+      "name": "tradefriend_algo.db",
+      "source_sha256": "0920a9bf533a23952cef9c9a626d6c9652373f8fd1dd8899ce3255994e92aefb",
+      "backup_sha256": "f58e96d6c524023090122e74d86aaecb15cc923a679a17f791df93d73ebfb64e",
+      "source_bytes": 147456,
+      "backup_bytes": 147456,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "swing_trade_plans",
+            "rows": 39,
+            "schema": "CREATE TABLE swing_trade_plans (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n\n                symbol TEXT NOT NULL,\n                strategy TEXT,\n\n                direction TEXT DEFAULT 'BUY',\n                order_type TEXT DEFAULT 'MARKET',\n                trade_type TEXT DEFAULT 'SWING',\n                carry_forward INTEGER DEFAULT 1,\n                product_type TEXT DEFAULT 'CNC',\n\n                entry REAL NOT NULL,\n                sl REAL NOT NULL,\n                target1 REAL NOT NULL,\n                rr REAL,\n\n                status TEXT DEFAULT 'PLANNED',\n                expiry_date TEXT,\n                created_on TEXT DEFAULT (datetime('now')),\n                triggered_on TEXT\n            , atr REAL)",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "strategy",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                3,
+                "direction",
+                "TEXT",
+                0,
+                "'BUY'",
+                0
+              ],
+              [
+                4,
+                "order_type",
+                "TEXT",
+                0,
+                "'MARKET'",
+                0
+              ],
+              [
+                5,
+                "trade_type",
+                "TEXT",
+                0,
+                "'SWING'",
+                0
+              ],
+              [
+                6,
+                "carry_forward",
+                "INTEGER",
+                0,
+                "1",
+                0
+              ],
+              [
+                7,
+                "product_type",
+                "TEXT",
+                0,
+                "'CNC'",
+                0
+              ],
+              [
+                8,
+                "entry",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                9,
+                "sl",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                10,
+                "target1",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                11,
+                "rr",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                12,
+                "status",
+                "TEXT",
+                0,
+                "'PLANNED'",
+                0
+              ],
+              [
+                13,
+                "expiry_date",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                14,
+                "created_on",
+                "TEXT",
+                0,
+                "datetime('now')",
+                0
+              ],
+              [
+                15,
+                "triggered_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                16,
+                "atr",
+                "REAL",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          },
+          {
+            "name": "tradefriend_watchlist",
+            "rows": 39,
+            "schema": "CREATE TABLE tradefriend_watchlist (\n            symbol TEXT PRIMARY KEY,\n            strategy TEXT,\n            bias TEXT,\n            score INTEGER,\n            scanned_on TEXT DEFAULT (datetime('now')),\n            status TEXT DEFAULT 'WATCH'\n        )",
+            "columns": [
+              [
+                0,
+                "symbol",
+                "TEXT",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "strategy",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                2,
+                "bias",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                3,
+                "score",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                4,
+                "scanned_on",
+                "TEXT",
+                0,
+                "datetime('now')",
+                0
+              ],
+              [
+                5,
+                "status",
+                "TEXT",
+                0,
+                "'WATCH'",
+                0
+              ]
+            ],
+            "foreign_keys": []
+          },
+          {
+            "name": "tradefriend_workflow_runs",
+            "rows": 0,
+            "schema": "CREATE TABLE tradefriend_workflow_runs (\n                        run_id TEXT PRIMARY KEY,\n                        stage TEXT NOT NULL,\n                        status TEXT NOT NULL,\n                        scan_status TEXT,\n                        decision_status TEXT,\n                        started_at TEXT NOT NULL,\n                        updated_at TEXT NOT NULL,\n                        payload_json TEXT NOT NULL\n                    )",
+            "columns": [
+              [
+                0,
+                "run_id",
+                "TEXT",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "stage",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "status",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "scan_status",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                4,
+                "decision_status",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                5,
+                "started_at",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                6,
+                "updated_at",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                7,
+                "payload_json",
+                "TEXT",
+                1,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_broker_trades.db",
+      "source_sha256": "38a6bc81db670f936ebf9dbdb185cea94e207ad41e58cfb86989398f23a77aae",
+      "backup_sha256": "9848e3773a0deeb49b8aa1a280442055347ca56c840bfcf4a2c7ab20dec74ce6",
+      "source_bytes": 552960,
+      "backup_bytes": 552960,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_broker_trades",
+            "rows": 1743,
+            "schema": "CREATE TABLE tradefriend_broker_trades (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n\n                trade_id INTEGER NOT NULL,\n\n                broker TEXT NOT NULL,\n                order_mode TEXT NOT NULL,\n\n                symbol TEXT NOT NULL,\n                leg_type TEXT NOT NULL,           -- ENTRY / EXIT\n                side TEXT NOT NULL,               -- BUY / SELL\n                qty INTEGER NOT NULL,\n\n                exchange TEXT,\n                product TEXT,\n                order_type TEXT,\n\n                resolved_id TEXT,\n                broker_order_id TEXT,\n\n                parent_trade_id INTEGER,          -- EXIT \u2192 ENTRY broker_trade_id\n\n                status TEXT NOT NULL,              -- CREATED / SUCCESS / FAILED\n                position_status TEXT NOT NULL,     -- OPEN / PARTIAL_EXIT / CLOSED\n\n                error_message TEXT,\n                request_payload TEXT,\n                response_payload TEXT,\n\n                created_on TEXT,\n                updated_on TEXT\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "trade_id",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "broker",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "order_mode",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                4,
+                "symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                5,
+                "leg_type",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                6,
+                "side",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                7,
+                "qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                8,
+                "exchange",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                9,
+                "product",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                10,
+                "order_type",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                11,
+                "resolved_id",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                12,
+                "broker_order_id",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                13,
+                "parent_trade_id",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                14,
+                "status",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                15,
+                "position_status",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                16,
+                "error_message",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                17,
+                "request_payload",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                18,
+                "response_payload",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                19,
+                "created_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                20,
+                "updated_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_dhan_instrument.db",
+      "source_sha256": "12e11fd28644235070cc7282c454a7235a19f118f5463421feddd9ca40156be1",
+      "backup_sha256": "34ec7fe7f8392e4c26f540226455c532d351819cc7e5220eb21b9abc470d41a7",
+      "source_bytes": 36864,
+      "backup_bytes": 36864,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_dhan_instrument",
+            "rows": 0,
+            "schema": "CREATE TABLE tradefriend_dhan_instrument (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n\n                symbol TEXT UNIQUE NOT NULL,        -- SBIN-EQ\n                trading_symbol TEXT NOT NULL,       -- SBIN\n                security_id TEXT UNIQUE NOT NULL,   -- Dhan security id\n\n                exchange TEXT DEFAULT 'NSE',\n                segment TEXT DEFAULT 'EQ',\n\n                is_active INTEGER DEFAULT 1,\n\n                source_hash TEXT UNIQUE,\n                added_on TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n                updated_on TIMESTAMP\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "trading_symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "security_id",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                4,
+                "exchange",
+                "TEXT",
+                0,
+                "'NSE'",
+                0
+              ],
+              [
+                5,
+                "segment",
+                "TEXT",
+                0,
+                "'EQ'",
+                0
+              ],
+              [
+                6,
+                "is_active",
+                "INTEGER",
+                0,
+                "1",
+                0
+              ],
+              [
+                7,
+                "source_hash",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                8,
+                "added_on",
+                "TIMESTAMP",
+                0,
+                "CURRENT_TIMESTAMP",
+                0
+              ],
+              [
+                9,
+                "updated_on",
+                "TIMESTAMP",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_order_audit.db",
+      "source_sha256": "50a2ab2ac0db110661de9e0b6e53e9dbf34404ff935b983859f6a039e2f67cab",
+      "backup_sha256": "4f179949d43a68b0cc4b4bcdeda81d9b97696f61db7969041150114b46ae76e4",
+      "source_bytes": 315392,
+      "backup_bytes": 315392,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_order_audit",
+            "rows": 1064,
+            "schema": "CREATE TABLE tradefriend_order_audit (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n\n                trade_id INTEGER,\n                symbol TEXT NOT NULL,\n\n                broker TEXT NOT NULL,          -- OMS / DHAN / ANGEL\n                order_mode TEXT NOT NULL,      -- PAPER / LIVE\n\n                side TEXT NOT NULL,            -- BUY / SELL\n                qty INTEGER NOT NULL,\n\n                resolved_id TEXT,              -- token / security_id\n                exchange TEXT,\n                product TEXT,\n                order_type TEXT,\n\n                request_payload TEXT,\n                response_payload TEXT,\n\n                status TEXT NOT NULL,          -- ATTEMPTED / SUCCESS / FAILED / SKIPPED\n                error_message TEXT,\n\n                created_on TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "trade_id",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                2,
+                "symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "broker",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                4,
+                "order_mode",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                5,
+                "side",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                6,
+                "qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                7,
+                "resolved_id",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                8,
+                "exchange",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                9,
+                "product",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                10,
+                "order_type",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                11,
+                "request_payload",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                12,
+                "response_payload",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                13,
+                "status",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                14,
+                "error_message",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                15,
+                "created_on",
+                "TIMESTAMP",
+                0,
+                "CURRENT_TIMESTAMP",
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_order_config.db",
+      "source_sha256": "c9e7fef621d3a6279ecd87d4831676f4e2e0966b95efff425f136750d9a140ee",
+      "backup_sha256": "edb6fe7f62cedaaef9b80ad0aa9cfcb3cb212cc775756e3d5b85efbd9bcc907d",
+      "source_bytes": 8192,
+      "backup_bytes": 8192,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_order_config",
+            "rows": 1,
+            "schema": "CREATE TABLE tradefriend_order_config (\n                id INTEGER PRIMARY KEY CHECK (id = 1),\n\n                -- GLOBAL OMS FLAGS\n                order_mode TEXT DEFAULT 'PAPER',   -- PAPER | LIVE\n                allow_multi_broker INTEGER DEFAULT 1,\n\n                -- DHAN\n                dhan_enabled INTEGER DEFAULT 1,\n                dhan_auto_order INTEGER DEFAULT 0,\n                dhan_max_qty INTEGER,\n\n                -- ANGEL\n                angel_enabled INTEGER DEFAULT 1,\n                angel_auto_order INTEGER DEFAULT 0,\n                angel_max_qty INTEGER,\n\n                updated_on TEXT\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "order_mode",
+                "TEXT",
+                0,
+                "'PAPER'",
+                0
+              ],
+              [
+                2,
+                "allow_multi_broker",
+                "INTEGER",
+                0,
+                "1",
+                0
+              ],
+              [
+                3,
+                "dhan_enabled",
+                "INTEGER",
+                0,
+                "1",
+                0
+              ],
+              [
+                4,
+                "dhan_auto_order",
+                "INTEGER",
+                0,
+                "0",
+                0
+              ],
+              [
+                5,
+                "dhan_max_qty",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                6,
+                "angel_enabled",
+                "INTEGER",
+                0,
+                "1",
+                0
+              ],
+              [
+                7,
+                "angel_auto_order",
+                "INTEGER",
+                0,
+                "0",
+                0
+              ],
+              [
+                8,
+                "angel_max_qty",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                9,
+                "updated_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_orders.db",
+      "source_sha256": "df2238d83012fc030cb9d7acf6979b97a459cfc55ff9caf12929fb4fa130023d",
+      "backup_sha256": "1a51c41b55abcbb45abd66fb271e219030f60a2eaaf9fe6f3f1a5da86bc841f3",
+      "source_bytes": 40960,
+      "backup_bytes": 40960,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_orders",
+            "rows": 16,
+            "schema": "CREATE TABLE tradefriend_orders (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n\n                trade_id INTEGER NOT NULL,\n                broker TEXT NOT NULL,\n\n                -- Broker Identifiers\n                broker_order_id TEXT NOT NULL,\n                broker_unique_id TEXT,\n\n                -- Order Info\n                leg_type TEXT NOT NULL,\n                order_mode TEXT NOT NULL,\n                side TEXT NOT NULL,\n                qty INTEGER NOT NULL,\n\n                -- Execution Info\n                filled_qty INTEGER DEFAULT 0,\n                avg_price REAL DEFAULT 0,\n                status TEXT NOT NULL,\n\n                -- Error / Rejection\n                rejection_reason TEXT,\n\n                -- Recon Control\n                recon_retry_count INTEGER DEFAULT 0,\n                recon_error TEXT,\n                last_reconciled_at TEXT,\n\n                -- Timestamps\n                created_on TEXT NOT NULL,\n                updated_on TEXT NOT NULL, paper_fill_qty INTEGER, paper_fill_price REAL, paper_fill_at TEXT,\n\n                -- Constraints\n                UNIQUE(broker_order_id)\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "trade_id",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "broker",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "broker_order_id",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                4,
+                "broker_unique_id",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                5,
+                "leg_type",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                6,
+                "order_mode",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                7,
+                "side",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                8,
+                "qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                9,
+                "filled_qty",
+                "INTEGER",
+                0,
+                "0",
+                0
+              ],
+              [
+                10,
+                "avg_price",
+                "REAL",
+                0,
+                "0",
+                0
+              ],
+              [
+                11,
+                "status",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                12,
+                "rejection_reason",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                13,
+                "recon_retry_count",
+                "INTEGER",
+                0,
+                "0",
+                0
+              ],
+              [
+                14,
+                "recon_error",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                15,
+                "last_reconciled_at",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                16,
+                "created_on",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                17,
+                "updated_on",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                18,
+                "paper_fill_qty",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                19,
+                "paper_fill_price",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                20,
+                "paper_fill_at",
+                "TEXT",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_realized_pnl.db",
+      "source_sha256": "e0cc7dab4e0671886fa0ad658c1a082a42abef26f749f485051568fcff2b116f",
+      "backup_sha256": "5ebc20bcb005926f18f5c4f01faebdcc9ae88cf7d6a43c7f2a96c14b5bc97603",
+      "source_bytes": 196608,
+      "backup_bytes": 196608,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_realized_pnl",
+            "rows": 562,
+            "schema": "CREATE TABLE tradefriend_realized_pnl (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n\n                trade_id INTEGER NOT NULL,\n                broker_trade_id INTEGER,\n\n                symbol TEXT NOT NULL,\n                side TEXT NOT NULL,                -- BUY / SELL (original side)\n                mode TEXT NOT NULL,        \n                exit_reason TEXT NOT NULL,\n\n                qty INTEGER NOT NULL,\n\n                entry_price REAL NOT NULL,\n                exit_price REAL NOT NULL,\n\n                pnl_amount REAL NOT NULL,\n\n                exit_time TEXT NOT NULL,\n                exit_date TEXT NOT NULL,           -- YYYY-MM-DD\n                exit_week TEXT NOT NULL,           -- YYYY-WW\n                exit_month TEXT NOT NULL           -- YYYY-MM\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "trade_id",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "broker_trade_id",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                3,
+                "symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                4,
+                "side",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                5,
+                "mode",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                6,
+                "exit_reason",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                7,
+                "qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                8,
+                "entry_price",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                9,
+                "exit_price",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                10,
+                "pnl_amount",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                11,
+                "exit_time",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                12,
+                "exit_date",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                13,
+                "exit_week",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                14,
+                "exit_month",
+                "TEXT",
+                1,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_settings.db",
+      "source_sha256": "2e73f3fc549de611ed16ec8f29bbb4dc970f081cff0033299abed23fc30b3a73",
+      "backup_sha256": "8f9481f0de34b89f6093abc3f67a7152409747b8274ecd578fa1eb71077e70a9",
+      "source_bytes": 16384,
+      "backup_bytes": 16384,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_order_capital",
+            "rows": 4,
+            "schema": "CREATE TABLE tradefriend_order_capital (\n                    order_id INTEGER NOT NULL,\n                    leg_type TEXT NOT NULL,\n                    cumulative_qty INTEGER NOT NULL,\n                    cumulative_value REAL NOT NULL,\n                    updated_on TEXT DEFAULT CURRENT_TIMESTAMP,\n                    PRIMARY KEY (order_id, leg_type)\n                )",
+            "columns": [
+              [
+                0,
+                "order_id",
+                "INTEGER",
+                1,
+                null,
+                1
+              ],
+              [
+                1,
+                "leg_type",
+                "TEXT",
+                1,
+                null,
+                2
+              ],
+              [
+                2,
+                "cumulative_qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "cumulative_value",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                4,
+                "updated_on",
+                "TEXT",
+                0,
+                "CURRENT_TIMESTAMP",
+                0
+              ]
+            ],
+            "foreign_keys": []
+          },
+          {
+            "name": "tradefriend_settings",
+            "rows": 1,
+            "schema": "CREATE TABLE tradefriend_settings (\n                id INTEGER PRIMARY KEY CHECK (id = 1),\n\n                -- TRADE MODE\n                trade_mode TEXT DEFAULT 'PAPER',\n                -- CAPITAL & RISK\n                total_capital REAL,\n                max_swing_capital REAL,\n                available_swing_capital REAL,\n                max_per_trade_capital REAL,\n                max_open_trades INTEGER,\n\n                -- PRICE RANGE \u2192 FIXED QTY\n                qty_gt_100 INTEGER,\n                qty_gt_200 INTEGER,\n                qty_gt_500 INTEGER,\n                qty_gt_700 INTEGER,\n                qty_gt_1000 INTEGER,\n                qty_gt_1500 INTEGER,\n                qty_gt_2000 INTEGER,\n\n                -- TARGET / SL MODE\n                target_sl_mode TEXT,      -- TRADITIONAL / FIXED\n\n                -- FIXED MODE ONLY\n                fixed_target_percent REAL,\n                fixed_sl_percent REAL,\n\n                updated_on TEXT\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "trade_mode",
+                "TEXT",
+                0,
+                "'PAPER'",
+                0
+              ],
+              [
+                2,
+                "total_capital",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                3,
+                "max_swing_capital",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                4,
+                "available_swing_capital",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                5,
+                "max_per_trade_capital",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                6,
+                "max_open_trades",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                7,
+                "qty_gt_100",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                8,
+                "qty_gt_200",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                9,
+                "qty_gt_500",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                10,
+                "qty_gt_700",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                11,
+                "qty_gt_1000",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                12,
+                "qty_gt_1500",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                13,
+                "qty_gt_2000",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                14,
+                "target_sl_mode",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                15,
+                "fixed_target_percent",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                16,
+                "fixed_sl_percent",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                17,
+                "updated_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_stocmaster.db",
+      "source_sha256": "fb7b3af0fff4906b43a411326c9beef6f41ffd0cd319a41a69634214c6fdd075",
+      "backup_sha256": "3aa8c870a7824dca69c1a3cc3e11429e5c3a0abaa2e718357722672e8fe12a58",
+      "source_bytes": 413696,
+      "backup_bytes": 413696,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_stocmaster",
+            "rows": 1640,
+            "schema": "CREATE TABLE tradefriend_stocmaster (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                symbol TEXT UNIQUE NOT NULL,\n                symbol_name TEXT NOT NULL,\n                token TEXT NOT NULL,\n                symbolnameltp TEXT,\n                is_active INTEGER DEFAULT 1,\n                last_ltp_check TIMESTAMP,\n                created_on TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n                updated_on TIMESTAMP,\n                deactivated_on TIMESTAMP\n            )",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "symbol_name",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "token",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                4,
+                "symbolnameltp",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                5,
+                "is_active",
+                "INTEGER",
+                0,
+                "1",
+                0
+              ],
+              [
+                6,
+                "last_ltp_check",
+                "TIMESTAMP",
+                0,
+                null,
+                0
+              ],
+              [
+                7,
+                "created_on",
+                "TIMESTAMP",
+                0,
+                "CURRENT_TIMESTAMP",
+                0
+              ],
+              [
+                8,
+                "updated_on",
+                "TIMESTAMP",
+                0,
+                null,
+                0
+              ],
+              [
+                9,
+                "deactivated_on",
+                "TIMESTAMP",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_trade_history.db",
+      "source_sha256": "c347d83987118e4345f90f6d944df6225d2f8c818c349ffb944163fbbc623ed2",
+      "backup_sha256": "c4e0837384cba5f159580bf4bc7a63439065fbe67b8aecab89c487e2ea6f1253",
+      "source_bytes": 32768,
+      "backup_bytes": 32768,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_trade_history",
+            "rows": 93,
+            "schema": "CREATE TABLE tradefriend_trade_history (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n\n                symbol TEXT,\n                entry REAL,\n                sl REAL,\n                target REAL,\n\n                qty INTEGER,\n                initial_qty INTEGER,\n\n                exit_price REAL,\n                exit_reason TEXT,\n\n                position_value REAL,\n                risk_amount REAL,\n\n                confidence REAL,\n                status TEXT,\n\n                entry_day TEXT,\n                created_on TEXT,\n                closed_on TEXT\n            , source_trade_id INTEGER, exit_proceeds REAL NOT NULL DEFAULT 0, realized_pnl REAL NOT NULL DEFAULT 0)",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "symbol",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                2,
+                "entry",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                3,
+                "sl",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                4,
+                "target",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                5,
+                "qty",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                6,
+                "initial_qty",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                7,
+                "exit_price",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                8,
+                "exit_reason",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                9,
+                "position_value",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                10,
+                "risk_amount",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                11,
+                "confidence",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                12,
+                "status",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                13,
+                "entry_day",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                14,
+                "created_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                15,
+                "closed_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                16,
+                "source_trade_id",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                17,
+                "exit_proceeds",
+                "REAL",
+                1,
+                "0",
+                0
+              ],
+              [
+                18,
+                "realized_pnl",
+                "REAL",
+                1,
+                "0",
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    },
+    {
+      "name": "tradefriend_trades.db",
+      "source_sha256": "0b22003bf76a5d0ff789d8540a03609242f1fc38bf7063a8be8ccbb674770235",
+      "backup_sha256": "c65835814711ad1d79708011676d610e763c13e75eb95c7606984e661cabeabc",
+      "source_bytes": 81920,
+      "backup_bytes": 81920,
+      "inventory": {
+        "integrity_check": [
+          [
+            "ok"
+          ]
+        ],
+        "foreign_key_check": [],
+        "tables": [
+          {
+            "name": "tradefriend_applied_order_fills",
+            "rows": 4,
+            "schema": "CREATE TABLE tradefriend_applied_order_fills (\n                    order_id TEXT PRIMARY KEY,\n                    trade_id INTEGER NOT NULL,\n                    cumulative_qty INTEGER NOT NULL DEFAULT 0,\n                    cumulative_value REAL NOT NULL DEFAULT 0,\n                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n                )",
+            "columns": [
+              [
+                0,
+                "order_id",
+                "TEXT",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "trade_id",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                2,
+                "cumulative_qty",
+                "INTEGER",
+                1,
+                "0",
+                0
+              ],
+              [
+                3,
+                "cumulative_value",
+                "REAL",
+                1,
+                "0",
+                0
+              ],
+              [
+                4,
+                "updated_at",
+                "TEXT",
+                0,
+                "CURRENT_TIMESTAMP",
+                0
+              ]
+            ],
+            "foreign_keys": []
+          },
+          {
+            "name": "tradefriend_trades",
+            "rows": 9,
+            "schema": "CREATE TABLE tradefriend_trades (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                swing_plan_id INTEGER,               -- \ud83d\udd11 future linkage\n                symbol TEXT NOT NULL,\n                side TEXT NOT NULL DEFAULT 'BUY',\n\n                entry REAL  NULL,\n                sl REAL NOT NULL,\n                trailing_sl REAL,\n                target REAL NOT NULL,\n\n                qty INTEGER NOT NULL,\n                initial_qty INTEGER NOT NULL,\n                remaining_qty INTEGER NOT NULL,\n\n                position_value REAL NOT NULL,\n                risk_amount REAL,\n                planned_entry REAL NOT NULL,\n                first_entry_time   TEXT,\n\n                confidence REAL DEFAULT 0,\n                status TEXT DEFAULT 'OPEN',      -- OPEN / PARTIAL\n                hold_mode INTEGER DEFAULT 0,\n\n                entry_day TEXT,\n                created_on TEXT,\n                updated_at TEXT\n            , atr REAL, partial_booked_qty INTEGER NOT NULL DEFAULT 0, realized_pnl REAL NOT NULL DEFAULT 0, exit_proceeds REAL NOT NULL DEFAULT 0, exit_reason TEXT, closed_on TEXT)",
+            "columns": [
+              [
+                0,
+                "id",
+                "INTEGER",
+                0,
+                null,
+                1
+              ],
+              [
+                1,
+                "swing_plan_id",
+                "INTEGER",
+                0,
+                null,
+                0
+              ],
+              [
+                2,
+                "symbol",
+                "TEXT",
+                1,
+                null,
+                0
+              ],
+              [
+                3,
+                "side",
+                "TEXT",
+                1,
+                "'BUY'",
+                0
+              ],
+              [
+                4,
+                "entry",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                5,
+                "sl",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                6,
+                "trailing_sl",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                7,
+                "target",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                8,
+                "qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                9,
+                "initial_qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                10,
+                "remaining_qty",
+                "INTEGER",
+                1,
+                null,
+                0
+              ],
+              [
+                11,
+                "position_value",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                12,
+                "risk_amount",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                13,
+                "planned_entry",
+                "REAL",
+                1,
+                null,
+                0
+              ],
+              [
+                14,
+                "first_entry_time",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                15,
+                "confidence",
+                "REAL",
+                0,
+                "0",
+                0
+              ],
+              [
+                16,
+                "status",
+                "TEXT",
+                0,
+                "'OPEN'",
+                0
+              ],
+              [
+                17,
+                "hold_mode",
+                "INTEGER",
+                0,
+                "0",
+                0
+              ],
+              [
+                18,
+                "entry_day",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                19,
+                "created_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                20,
+                "updated_at",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                21,
+                "atr",
+                "REAL",
+                0,
+                null,
+                0
+              ],
+              [
+                22,
+                "partial_booked_qty",
+                "INTEGER",
+                1,
+                "0",
+                0
+              ],
+              [
+                23,
+                "realized_pnl",
+                "REAL",
+                1,
+                "0",
+                0
+              ],
+              [
+                24,
+                "exit_proceeds",
+                "REAL",
+                1,
+                "0",
+                0
+              ],
+              [
+                25,
+                "exit_reason",
+                "TEXT",
+                0,
+                null,
+                0
+              ],
+              [
+                26,
+                "closed_on",
+                "TEXT",
+                0,
+                null,
+                0
+              ]
+            ],
+            "foreign_keys": []
+          }
+        ]
+      },
+      "backup_integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "backup_foreign_key_check": []
+    }
+  ],
+  "files": [
+    {
+      "path": "morning_confirmation_state.json",
+      "bytes": 483,
+      "sha256": "2676b5ab1495b95293e23ced8bce2ab499dab71c0b0adc1a3cc1c518c8152ff5"
+    },
+    {
+      "path": "reports\\2026-12-24\\daily_scan_21-02-03.csv",
+      "bytes": 1855,
+      "sha256": "ee590336d6a0d2e5083e8f6b7a0308dc9b49bd71c9691e7507fa2375165a0cb3"
+    },
+    {
+      "path": "reports\\2026-12-24\\daily_scan_21-02-03.pdf",
+      "bytes": 3811,
+      "sha256": "5ccead0cc30a62ece988d2259237406c70f9e33b99876e6b4782d04bed4d6be4"
+    }
+  ],
+  "backed_up_report_directories": [
+    "reports/2026-12-23",
+    "reports/2026-12-24"
+  ]
+}

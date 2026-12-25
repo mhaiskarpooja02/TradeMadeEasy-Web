@@ -14,7 +14,7 @@ This README describes the repository as implemented. It is not a claim of live-m
 
 The application is intended to:
 
-1. Use an existing NSE stock master to select a bounded daily scan universe.
+1. Use the existing stock master database to select the active Nifty 500 daily scan universe.
 2. Retrieve historical NSE candles and apply the existing EMA swing research rules.
 3. Store scan opportunities in SQLite as Watchlist records and swing plans.
 4. Let an operator manually evaluate Watchlist entries from the Dashboard.
@@ -25,7 +25,7 @@ The application is intended to:
 | --- | --- | --- |
 | FastAPI pages and JSON endpoints | IMPLEMENTED | Local application routes are in `web/main.py`. |
 | NSE historical scan | IMPLEMENTED / VERIFICATION PENDING | Uses the NSE MCP client; live service behavior depends on external availability. |
-| Daily discovery | IMPLEMENTED | First 100 active symbols in deterministic symbol order, then exclusions. |
+| Daily discovery | IMPLEMENTED / VERIFICATION PENDING | Active database-backed Nifty 500 symbols, then Watchlist and active-trade exclusions. |
 | Dashboard manual entry evaluation | IMPLEMENTED | PAPER-only; inclusive range is `E <= LTP <= E + ₹2`. |
 | PAPER order persistence and reconciliation | IMPLEMENTED | Includes fill ledgers and recovery paths; legacy incomplete orders can require review. |
 | LIVE order path | IMPLEMENTED as guarded scaffolding; disabled | `LIVE_TRADING_ENABLED = False`; do not interpret this as enabled or validated. |
@@ -88,8 +88,7 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    A[Active stock master\nordered by symbol] --> B[Take first 100]
-    B --> C[Exclude WATCH / TRIGGERED\nand active trade symbols]
+    A[Active Nifty 500 stock master rows\nordered by symbol] --> C[Exclude WATCH / TRIGGERED\nand active trade symbols]
     C --> D[Fetch daily NSE candles\nthrough NSE MCP]
     D --> E[Indicators + EMA_SWING rules]
     E --> F{Qualifies?}
@@ -121,7 +120,7 @@ flowchart LR
 
 **IMPLEMENTED** in `DailyScanner._read_scan_universe()`, `_read_exclusions()`, `_filter_stocks()`, and `run()`:
 
-- `StockRepository.get_active_symbols()` returns active stock rows ordered by symbol. The scanner slices this ordered list to its first 100 records **before** applying exclusions. Exclusions do not cause the scanner to pull replacement stocks from beyond those 100.
+- `StockRepository.get_active_nifty500_symbols()` reads active rows with `is_nifty500 = 1` directly from the existing Stock Master database. There is no first-100 cap or runtime CSV/JSON dependency. The scanner applies Watchlist and active-trade exclusions to all returned rows.
 - Existing Watchlist symbols in `WATCH` or `TRIGGERED` status are excluded. `ARCHIVED` records are not excluded and can be discovered again.
 - Symbols with active trades are excluded by `TradeRepository.fetch_active_trades()`.
 - Daily candles are requested from a start date approximately 400 calendar days before the current Asia/Kolkata date through the current date. `IndicatorCalculator.calculate()` requires at least 200 candles. Separately, `SwingEntryPlanner` uses the most recent 10 candles to derive support; this 10-candle planning lookback does not replace the 200-candle indicator minimum.
@@ -329,7 +328,7 @@ Times use `Asia/Kolkata` via `utils.trading_time`. The current scheduler logic i
 
 | Job | Window / cadence | Prerequisites |
 | --- | --- | --- |
-| Daily scan | 07:00–08:51, once per date | Weekday according to `is_trading_day`; scan selected first 100 active rows. |
+| Daily scan | 07:00–08:51, once per date | Weekday according to `is_trading_day`; scan eligible active Nifty 500 rows after exclusions. |
 | Decision runner | 09:15–10:07 | Today's scan must have completed successfully. Evaluates active swing plans and creates/refreshes READY trade records, not orders. |
 | Morning confirmation | Four configured slots at 09:16, 09:21, 09:26, 09:31; retries within five-minute slot if not scheduled | Weekday and READY trades. |
 | PAPER trade monitoring | 09:15–15:30, every 30 seconds | `PAPER_TRADE` true and weekday. Reconciles pending PAPER exits and monitors open trades. |
@@ -399,7 +398,7 @@ The separate `tests/` directory contains pytest-style module tests. The `run_che
 | `ModuleNotFoundError: niftyterminal` | Install the approved package/version in the active venv; it is imported by `providers/nse_quote_provider.py` but absent from both requirements files. |
 | Quote rejected for symbol identity | Confirm the requested symbol exists in NSE's returned `equityResponse[0].metaData.symbol`. Missing/empty/UNKNOWN/mismatched identities intentionally fail closed. |
 | Scan cannot connect or historical data is incomplete | Check network access to the configured NSE MCP endpoint, response status/pagination, and whether 200 valid EQ candles are available. |
-| No Watchlist rows | Confirm `dbdata\tradefriend_algo.db` has `tradefriend_watchlist` records. Dashboard excludes ARCHIVED records. A scan only evaluates first 100 active symbols and excludes WATCH/TRIGGERED and active trades. |
+| No Watchlist rows | Confirm `dbdata\tradefriend_algo.db` has `tradefriend_watchlist` records and the Stock Master has active Nifty 500 members. Dashboard excludes ARCHIVED records. Scanning excludes WATCH/TRIGGERED and active trades. |
 | Entry evaluation returns WAITING | Verify that a current approved, unexpired plan and READY trade exist and that the live quote is within the inclusive planned entry to planned entry + ₹2 range. |
 | Entry is pending reconciliation | Inspect the existing PAPER entry order and its persisted fill quantity/price; retry evaluation to recover the same order. Missing/ambiguous/incomplete fills require review. |
 | Exit recovery reports manual review | Inspect the existing pending PAPER EXIT, its trade relationship, persisted fill details, and order-ID ledgers. Do not create a replacement order or infer an orphan relationship. |
@@ -435,8 +434,7 @@ repositories/    SQLite persistence and accounting
 services/        Historical data and email services
 web/             FastAPI app, controllers, templates, static assets
 reports/         PDF/CSV report generation
-Masterdata/      Stock and instrument master source data
-dbdata/          Runtime SQLite data (not source-controlled)
+dbdata/          Runtime SQLite data; Stock Master is the scanner source of truth
 testpy/          Consolidated check runner and its existing test fixtures
 tests/           Separate pytest-style unit test modules
 run_web.bat      Windows local web launcher

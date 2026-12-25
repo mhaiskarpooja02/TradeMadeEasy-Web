@@ -11,6 +11,7 @@ from core.daily_scanner import DailyScanner
 from core.decision_runner import DecisionRunner
 from core.morning_confirmation import MorningConfirmation
 from core.order_reconciler import OrderReconciler
+from core.paper_monitor_cycle import serialized_paper_monitor_cycle
 from core.trade_finalizer import TradeFinalizer
 from core.trade_monitor import TradeMonitor
 from core.exit_executor import ExitExecutor
@@ -426,6 +427,7 @@ class TradeScheduler:
         return result
 
     @staticmethod
+    @serialized_paper_monitor_cycle
     def _run_paper_trade_monitoring():
         """Monitor open PAPER trades and simulate/reconcile exit fills."""
         if not trading_config.PAPER_TRADE:

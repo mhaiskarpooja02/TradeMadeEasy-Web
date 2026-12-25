@@ -2,10 +2,17 @@
 import logging
 import math
 import threading
-from datetime import date, datetime
+import time
+import uuid
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import config.trading_config as trading_config
+from core.entry_eligibility import (
+    ENTRY_PRICE_TOLERANCE,
+    PlanLookupError,
+    validate_trade_plan,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -13,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 class WatchlistEntryService:
 
-    ENTRY_TOLERANCE = 2.0
+    ENTRY_TOLERANCE = ENTRY_PRICE_TOLERANCE
     VALIDATION_KEYS = (
         "plan_exists",
         "plan_approved",
@@ -116,6 +123,13 @@ class WatchlistEntryService:
             if symbol:
                 trade_map[symbol] = trade
 
+        logger.info(
+            "WATCHLIST_ENTRY TRADE_LOOKUP_BATCH "
+            "lookup_method=trade_repo.fetch_active_trades returned_records=%s "
+            "matching_symbols=%s",
+            len(trades),
+            len(trade_map),
+        )
         return trade_map
 
     def _get_valid_plan_ids(self):
@@ -133,13 +147,16 @@ class WatchlistEntryService:
             exchange="NSE",
             trading_symbol=symbol,
         )
+        response_type = type(quote).__name__
 
         if not quote:
             return {
                 "valid": False,
-                "retrieved": True,
+                "retrieved": False,
                 "requested_symbol": symbol,
                 "returned_symbol": None,
+                "response_type": response_type,
+                "provider_status": "EMPTY",
                 "reason": "No quote returned by market data provider.",
             }
 
@@ -151,6 +168,8 @@ class WatchlistEntryService:
                 "retrieved": True,
                 "requested_symbol": symbol,
                 "returned_symbol": None,
+                "response_type": response_type,
+                "provider_status": "INVALID_RESPONSE",
                 "reason": "Invalid quote response.",
             }
 
@@ -170,6 +189,13 @@ class WatchlistEntryService:
                 "retrieved": True,
                 "requested_symbol": symbol,
                 "returned_symbol": returned_symbol,
+                "ltp": quote.get("ltp"),
+                "response_type": response_type,
+                "provider_status": (
+                    quote.get("status")
+                    or quote.get("status_code")
+                    or "RETURNED"
+                ),
                 "reason": (
                     "Quote symbol is missing or does not match the requested "
                     "Watchlist symbol."
@@ -184,6 +210,13 @@ class WatchlistEntryService:
                 "retrieved": True,
                 "requested_symbol": symbol,
                 "returned_symbol": returned_symbol,
+                "ltp": quote.get("ltp"),
+                "response_type": response_type,
+                "provider_status": (
+                    quote.get("status")
+                    or quote.get("status_code")
+                    or "RETURNED"
+                ),
                 "reason": "Invalid or non-positive LTP.",
             }
 
@@ -196,6 +229,12 @@ class WatchlistEntryService:
             "source": quote.get("source"),
             "retrieved_at": quote.get("retrieved_at"),
             "exchange_timestamp": quote.get("exchange_timestamp"),
+            "response_type": response_type,
+            "provider_status": (
+                quote.get("status")
+                or quote.get("status_code")
+                or "RETURNED"
+            ),
         }
 
     @classmethod
@@ -400,7 +439,27 @@ class WatchlistEntryService:
             require_persisted_fill=True,
         )
 
-    def _evaluate_stock(self, watchlist_item, trade_map, valid_plan_ids):
+    def _evaluate_stock(
+        self,
+        watchlist_item,
+        trade_map,
+        valid_plan_ids,
+        evaluation_id=None,
+    ):
+        pipeline_stages = (
+            "INITIALIZATION",
+            "WATCHLIST_TRADE_LOOKUP",
+            "PENDING_ORDER_CHECK",
+            "PLAN_VALIDATION",
+            "ENTRY_PRICE_VALIDATION",
+            "QUOTE_RETRIEVAL",
+            "ENTRY_RANGE_VALIDATION",
+            "EXECUTION",
+            "RECONCILIATION",
+        )
+        stage = "INITIALIZATION"
+        execution_attempted = False
+
         item = self._as_dict(watchlist_item)
         if not isinstance(item, dict):
             result = {
@@ -409,7 +468,41 @@ class WatchlistEntryService:
                 "status": "SKIPPED",
                 "reason": "Invalid Watchlist record.",
                 "validations": self._new_validations(),
+                "trade_lookup_attempted": False,
+                "trade_linked": False,
+                "quote_request_attempted": False,
+                "quote_retrieval_status": "NOT_ATTEMPTED",
+                "execution_attempted": False,
+                "early_exit": True,
+                "early_exit_stage": "INITIALIZATION",
             }
+            for validation in result["validations"].values():
+                validation["reason"] = (
+                    "Not checked because the Watchlist record is invalid."
+                )
+            logger.warning(
+                "WATCHLIST_ENTRY PROCESS_START evaluation_id=%s "
+                "requested_symbol=UNKNOWN watchlist_id=None trade_id=None "
+                "plan_id=None plan_status=None",
+                evaluation_id,
+            )
+            logger.warning(
+                "WATCHLIST_ENTRY FINAL_DECISION evaluation_id=%s "
+                "symbol=UNKNOWN plan_id=None watchlist_id=None trade_id=None "
+                "validations=%s final_status=SKIPPED reason=%s "
+                "execution_attempted=False quote_request_attempted=False",
+                evaluation_id,
+                result["validations"],
+                result["reason"],
+            )
+            logger.warning(
+                "WATCHLIST_ENTRY PIPELINE_STOP evaluation_id=%s "
+                "symbol=UNKNOWN stopped_at=INITIALIZATION condition=%s "
+                "subsequent_stages_not_run=%s final_status=SKIPPED",
+                evaluation_id,
+                result["reason"],
+                list(pipeline_stages[1:]),
+            )
             self._log_stock_result(result)
             return result
 
@@ -422,19 +515,162 @@ class WatchlistEntryService:
             "validations": self._new_validations(),
             "allowed_tolerance": self.ENTRY_TOLERANCE,
             "requested_symbol": symbol or None,
+            "trade_lookup_attempted": bool(symbol),
+            "trade_linked": False,
+            "quote_request_attempted": False,
+            "quote_retrieval_status": "NOT_ATTEMPTED",
+            "execution_attempted": False,
+            "unexpected_exception": False,
         }
 
         def finish(status, reason):
             result["status"] = status
             result["reason"] = reason
+            result["execution_attempted"] = execution_attempted
+
+            try:
+                stage_index = pipeline_stages.index(stage)
+            except ValueError:
+                stage_index = 0
+            skipped_stages = (
+                []
+                if status == "EXECUTED"
+                else list(pipeline_stages[stage_index + 1:])
+            )
+            if status != "EXECUTED" and stage != "FINAL":
+                result["early_exit_stage"] = stage
+                result["early_exit"] = True
+            else:
+                result["early_exit_stage"] = None
+                result["early_exit"] = False
+
+            for key, validation in result["validations"].items():
+                if (
+                    validation["status"] == "NOT_CHECKED"
+                    and not validation["reason"]
+                ):
+                    validation["reason"] = (
+                        f"Not checked; processing stopped at {stage}: "
+                        f"{reason}"
+                    )
+
+            for key in self.VALIDATION_KEYS:
+                validation = result["validations"].get(key) or {}
+                status_text = validation.get("status", "NOT_CHECKED")
+                log_method = (
+                    logger.warning if status_text == "FAILED" else logger.info
+                )
+                log_method(
+                    "WATCHLIST_ENTRY VALIDATION evaluation_id=%s symbol=%s "
+                    "plan_id=%s trade_id=%s validation=%s status=%s "
+                    "reason=%s",
+                    evaluation_id,
+                    result.get("symbol"),
+                    result.get("plan_id"),
+                    result.get("trade_id"),
+                    key,
+                    status_text,
+                    validation.get("reason"),
+                )
+
+            log_method = (
+                logger.error
+                if result.get("unexpected_exception")
+                or status == "EXECUTION_FAILED"
+                else logger.warning
+                if status in {
+                    "WAITING",
+                    "SKIPPED",
+                    "ALREADY_ACTIVE",
+                    "PENDING_RECONCILIATION",
+                    "PROCESSING_ERROR",
+                }
+                else logger.info
+            )
+            log_method(
+                "WATCHLIST_ENTRY FINAL_DECISION evaluation_id=%s symbol=%s "
+                "plan_id=%s watchlist_id=%s trade_id=%s validations=%s "
+                "final_status=%s reason=%s execution_attempted=%s "
+                "quote_request_attempted=%s",
+                evaluation_id,
+                result.get("symbol"),
+                result.get("plan_id"),
+                result.get("watchlist_id"),
+                result.get("trade_id"),
+                result.get("validations"),
+                status,
+                reason,
+                execution_attempted,
+                result.get("quote_request_attempted"),
+            )
+            logger.info(
+                "WATCHLIST_ENTRY PIPELINE_STOP evaluation_id=%s symbol=%s "
+                "stopped_at=%s condition=%s subsequent_stages_not_run=%s "
+                "final_status=%s",
+                evaluation_id,
+                result.get("symbol"),
+                "FINAL" if status == "EXECUTED" else stage,
+                reason,
+                skipped_stages,
+                status,
+            )
             self._log_stock_result(result)
             return result
 
         if not symbol:
+            logger.warning(
+                "WATCHLIST_ENTRY PROCESS_START evaluation_id=%s "
+                "requested_symbol=%s watchlist_id=%s trade_id=None "
+                "plan_id=None plan_status=None",
+                evaluation_id,
+                symbol or None,
+                item.get("id"),
+            )
             return finish("SKIPPED", "Watchlist record has no symbol.")
 
+        stage = "WATCHLIST_TRADE_LOOKUP"
         trade = trade_map.get(symbol)
+        result["trade_linked"] = isinstance(trade, dict)
+        logger.info(
+            "WATCHLIST_ENTRY PROCESS_START evaluation_id=%s "
+            "requested_symbol=%s watchlist_id=%s trade_id=%s plan_id=%s "
+            "plan_status=%s",
+            evaluation_id,
+            symbol,
+            item.get("id"),
+            trade.get("id") if isinstance(trade, dict) else None,
+            trade.get("swing_plan_id") if isinstance(trade, dict) else None,
+            trade.get("plan_status") if isinstance(trade, dict) else None,
+        )
+        logger.info(
+            "WATCHLIST_ENTRY TRADE_LOOKUP evaluation_id=%s "
+            "lookup_method=trade_repo.fetch_active_trades+symbol_map "
+            "lookup_symbol=%s matching_watchlist_record=%s "
+            "watchlist_status=%s matching_trade_records=%s trade_id=%s "
+            "trade_status=%s linked=%s",
+            evaluation_id,
+            symbol,
+            True,
+            item.get("status"),
+            1 if isinstance(trade, dict) else 0,
+            trade.get("id") if isinstance(trade, dict) else None,
+            trade.get("status") if isinstance(trade, dict) else None,
+            isinstance(trade, dict),
+        )
         if not trade:
+            logger.warning(
+                "WATCHLIST_ENTRY TRADE_NOT_LINKED evaluation_id=%s "
+                "symbol=%s watchlist_id=%s lookup_result=no matching active "
+                "trade returned by fetch_active_trades "
+                "reason=No trade is linked to this Watchlist symbol.",
+                evaluation_id,
+                symbol,
+                item.get("id"),
+            )
+            plan = self.swing_plan_repo.fetch_latest_entry_plan_by_symbol(
+                symbol
+            )
+            plan = self._as_dict(plan)
             self._set_validation(
                 result,
                 "trade_ready",
@@ -448,6 +684,44 @@ class WatchlistEntryService:
                 "PASSED",
                 False,
                 "No active trade was found for this symbol.",
+            )
+            if isinstance(plan, dict):
+                plan_entry = self._positive_number(plan.get("entry"))
+                result["plan_id"] = plan.get("id")
+                result["plan_status"] = str(
+                    plan.get("status") or ""
+                ).strip().upper()
+                if plan_entry is not None:
+                    result.update({
+                        "plan_entry": plan_entry,
+                        "planned_entry": plan_entry,
+                        "entry_range": {
+                            "minimum": plan_entry,
+                            "maximum": (
+                                plan_entry + self.ENTRY_TOLERANCE
+                            ),
+                        },
+                        "allowed_tolerance": self.ENTRY_TOLERANCE,
+                    })
+            logger.info(
+                "WATCHLIST_ENTRY DISPLAY_PLAN_LOOKUP evaluation_id=%s "
+                "method=swing_plan_repo.fetch_latest_entry_plan_by_symbol "
+                "symbol=%s matches=%s plan_id=%s plan_status=%s",
+                evaluation_id,
+                symbol,
+                1 if isinstance(plan, dict) else 0,
+                result.get("plan_id"),
+                result.get("plan_status"),
+            )
+            logger.info(
+                "WATCHLIST_ENTRY PROCESS_CONTEXT evaluation_id=%s "
+                "symbol=%s watchlist_id=%s trade_id=None plan_id=%s "
+                "plan_status=%s",
+                evaluation_id,
+                symbol,
+                item.get("id"),
+                result.get("plan_id"),
+                result.get("plan_status"),
             )
             return finish(
                 "WAITING",
@@ -490,10 +764,12 @@ class WatchlistEntryService:
             f"Trade status is {trade_status or 'UNKNOWN'}.",
         )
 
+        stage = "PENDING_ORDER_CHECK"
         if trade_status in {"ENTRY_IN_PROGRESS", "OPEN", "PARTIAL", "READY"}:
             try:
                 pending_orders = self._get_pending_paper_entry_orders(trade_id)
             except Exception as exc:
+                result["unexpected_exception"] = True
                 self._set_validation(
                     result, "pending_order_detected", "FAILED", None,
                     f"Pending-order lookup failed: {exc}",
@@ -530,12 +806,14 @@ class WatchlistEntryService:
                 )
 
             if trade_status in {"ENTRY_IN_PROGRESS", "OPEN", "PARTIAL"}:
+                stage = "RECONCILIATION"
                 try:
                     recovery = self._recover_pending_paper_entry(
                         trade_id,
                         pending_orders,
                     )
                 except Exception as exc:
+                    result["unexpected_exception"] = True
                     logger.exception(
                         "PAPER entry reconciliation recovery failed for trade %s",
                         trade_id,
@@ -585,114 +863,59 @@ class WatchlistEntryService:
                 "Only BUY trades are supported by this check.",
             )
 
-        plan_id = trade.get("swing_plan_id")
-        result["plan_id"] = plan_id
-        if plan_id is None:
-            self._set_validation(
-                result, "plan_exists", "FAILED", False,
-                "Trade has no linked swing plan ID.",
-            )
-            return finish("SKIPPED", "Trade has no linked swing plan.")
-
+        stage = "PLAN_VALIDATION"
+        result["plan_id"] = trade.get("swing_plan_id")
         try:
-            plan = self._as_dict(self.swing_plan_repo.fetch_by_id(plan_id))
-        except Exception as exc:
+            plan_validation = validate_trade_plan(
+                trade=trade,
+                swing_plan_repo=self.swing_plan_repo,
+                valid_plan_ids=valid_plan_ids,
+                today=datetime.now(self.IST).date(),
+            )
+        except PlanLookupError as exc:
+            result["unexpected_exception"] = True
             self._set_validation(
                 result, "plan_exists", "FAILED", None,
                 f"Plan lookup failed: {exc}",
             )
-            return finish("PROCESSING_ERROR", f"Swing plan lookup failed: {exc}")
-
-        plan_exists = isinstance(plan, dict)
-        self._set_validation(
-            result,
-            "plan_exists",
-            "PASSED" if plan_exists else "FAILED",
-            plan_exists,
-            "Linked swing plan was found." if plan_exists
-            else "Linked swing plan was not found.",
-        )
-        if not plan_exists:
-            return finish("SKIPPED", "Linked swing plan was not found.")
-
-        plan_status = str(plan.get("status") or "").strip().upper()
-        result["plan_status"] = plan_status
-        plan_approved = plan_status == "APPROVED"
-        self._set_validation(
-            result,
-            "plan_approved",
-            "PASSED" if plan_approved else "FAILED",
-            plan_approved,
-            f"Swing plan status is {plan_status or 'UNKNOWN'}.",
-        )
-
-        expiry_value = plan.get("expiry_date")
-        try:
-            expiry_date = (
-                date.fromisoformat(str(expiry_value)[:10])
-                if expiry_value
-                else None
+            return finish(
+                "PROCESSING_ERROR",
+                f"Swing plan lookup failed: {exc}",
             )
-            plan_not_expired = (
-                expiry_date is None
-                or expiry_date >= datetime.now(self.IST).date()
-            )
-            expiry_reason = (
-                "Swing plan has no expiry date."
-                if expiry_date is None
-                else f"Swing plan expiry date is {expiry_date.isoformat()}."
-            )
-        except (TypeError, ValueError):
-            plan_not_expired = False
-            expiry_reason = "Swing plan expiry date is invalid."
-        self._set_validation(
-            result,
-            "plan_not_expired",
-            "PASSED" if plan_not_expired else "FAILED",
-            plan_not_expired,
-            expiry_reason,
+
+        result["plan_id"] = plan_validation["plan_id"]
+        plan = plan_validation["plan"]
+        if isinstance(plan, dict):
+            result["plan_status"] = str(
+                plan.get("status") or ""
+            ).strip().upper()
+            plan_entry = self._positive_number(plan.get("entry"))
+            if plan_entry is not None:
+                result["plan_entry"] = plan_entry
+        logger.info(
+            "WATCHLIST_ENTRY PROCESS_CONTEXT evaluation_id=%s "
+            "symbol=%s watchlist_id=%s trade_id=%s plan_id=%s "
+            "plan_status=%s",
+            evaluation_id,
+            symbol,
+            item.get("id"),
+            trade_id,
+            result.get("plan_id"),
+            result.get("plan_status"),
         )
 
-        plan_id_is_valid = str(plan_id) in valid_plan_ids
-        self._set_validation(
-            result,
-            "plan_in_valid_approved_set",
-            "PASSED" if plan_id_is_valid else "FAILED",
-            plan_id_is_valid,
-            (
-                "Plan is in the repository's valid approved plan set."
-                if plan_id_is_valid
-                else "Plan is absent from the repository's valid approved "
-                "plan set."
-            ),
-        )
-        if not plan_approved or not plan_not_expired or not plan_id_is_valid:
+        for key, (status, value, reason) in (
+            plan_validation["checks"].items()
+        ):
+            self._set_validation(result, key, status, value, reason)
+
+        if not plan_validation["eligible"]:
             return finish(
                 "SKIPPED",
-                "Linked swing plan is not currently valid and approved.",
+                plan_validation["reason"],
             )
 
-        latest_approved_plan_id = (
-            self.swing_plan_repo.get_latest_approved_plan_id_by_symbol(symbol)
-        )
-        latest_match = self._same_id(latest_approved_plan_id, plan_id)
-        self._set_validation(
-            result,
-            "latest_approved_plan",
-            "PASSED" if latest_match else "FAILED",
-            latest_match,
-            (
-                "Trade links to the latest approved plan."
-                if latest_match
-                else "Trade does not link to the latest approved plan."
-            ),
-        )
-        if not latest_match:
-            return finish(
-                "SKIPPED",
-                "Trade does not match the latest approved swing plan.",
-            )
-
+        stage = "ENTRY_PRICE_VALIDATION"
         planned_entry = self._positive_number(
             trade.get("planned_entry") or trade.get("entry")
         )
@@ -721,9 +944,47 @@ class WatchlistEntryService:
             "requested_symbol": symbol,
         })
 
+        stage = "QUOTE_RETRIEVAL"
+        normalized_quote_symbol = self._normalise_quote_symbol(symbol)
+        provider_name = type(self.quote_provider).__name__
+        quote_started_at = datetime.now(self.IST).isoformat()
+        quote_started = time.perf_counter()
+        result["quote_request_attempted"] = True
+        logger.info(
+            "WATCHLIST_ENTRY SYMBOL_NORMALIZATION evaluation_id=%s "
+            "requested_symbol=%s provider_symbol=%s provider=%s",
+            evaluation_id,
+            symbol,
+            normalized_quote_symbol,
+            provider_name,
+        )
+        logger.info(
+            "WATCHLIST_ENTRY QUOTE_REQUEST_START evaluation_id=%s "
+            "requested_symbol=%s provider=%s request_timestamp=%s "
+            "plan_id=%s trade_id=%s method=get_ltp(exchange=NSE,"
+            "trading_symbol=requested_symbol)",
+            evaluation_id,
+            symbol,
+            provider_name,
+            quote_started_at,
+            result.get("plan_id"),
+            trade_id,
+        )
         try:
             quote = self._get_quote(symbol)
         except Exception as exc:
+            result["unexpected_exception"] = True
+            logger.exception(
+                "WATCHLIST_ENTRY QUOTE_ERROR evaluation_id=%s "
+                "requested_symbol=%s plan_id=%s trade_id=%s "
+                "exception_type=%s exception_message=%s",
+                evaluation_id,
+                symbol,
+                result.get("plan_id"),
+                trade_id,
+                type(exc).__name__,
+                str(exc),
+            )
             quote = {
                 "valid": False,
                 "retrieved": False,
@@ -731,13 +992,34 @@ class WatchlistEntryService:
                     exc, "requested_symbol", symbol
                 ),
                 "returned_symbol": getattr(exc, "response_symbol", None),
+                "response_type": None,
+                "provider_status": "EXCEPTION",
                 "reason": f"Quote retrieval failed: {exc}",
             }
-        result["requested_symbol"] = quote.get("requested_symbol", symbol)
-        result["returned_quote_symbol"] = quote.get("returned_symbol")
+        duration_ms = (time.perf_counter() - quote_started) * 1000
         result["quote_retrieval_status"] = (
             "SUCCESS" if quote.get("retrieved") else "FAILED"
         )
+        logger.info(
+            "WATCHLIST_ENTRY QUOTE_RESPONSE evaluation_id=%s "
+            "requested_symbol=%s returned_symbol=%s response_type=%s "
+            "ltp=%s provider_response_status=%s retrieval_duration_ms=%.2f "
+            "empty_or_invalid=%s retrieved=%s",
+            evaluation_id,
+            quote.get("requested_symbol", symbol),
+            quote.get("returned_symbol"),
+            quote.get("response_type"),
+            quote.get("ltp"),
+            quote.get("provider_status"),
+            duration_ms,
+            not quote.get("valid"),
+            quote.get("retrieved"),
+        )
+        result["requested_symbol"] = quote.get("requested_symbol", symbol)
+        result["returned_quote_symbol"] = quote.get("returned_symbol")
+        result["quote_response_type"] = quote.get("response_type")
+        result["quote_provider_status"] = quote.get("provider_status")
+        result["quote_retrieval_duration_ms"] = duration_ms
         quote_valid = bool(quote.get("valid"))
         self._set_validation(
             result,
@@ -759,30 +1041,53 @@ class WatchlistEntryService:
             "quote_source": quote.get("source"),
             "retrieved_at": quote.get("retrieved_at"),
         })
+        stage = "ENTRY_RANGE_VALIDATION"
         in_range = planned_entry <= ltp <= upper_limit
+        entry_reason = (
+            "LTP is inside the inclusive planned-entry range."
+            if in_range
+            else (
+                "LTP is below the planned entry price."
+                if ltp < planned_entry
+                else "LTP is above the permitted entry range."
+            )
+        )
+        logger.info(
+            "WATCHLIST_ENTRY ENTRY_PRICE_VALIDATION evaluation_id=%s "
+            "symbol=%s plan_id=%s trade_id=%s planned_entry=%s ltp=%s "
+            "tolerance=%s lower_boundary=%s upper_boundary=%s "
+            "inside_entry_range=%s reason=%s",
+            evaluation_id,
+            symbol,
+            result.get("plan_id"),
+            trade_id,
+            planned_entry,
+            ltp,
+            self.ENTRY_TOLERANCE,
+            planned_entry,
+            upper_limit,
+            in_range,
+            entry_reason,
+        )
         self._set_validation(
             result,
             "entry_range_match",
             "PASSED" if in_range else "FAILED",
             in_range,
-            "Entry condition E <= LTP <= E + 2 was evaluated."
-            if in_range
-            else "LTP is outside the inclusive planned-entry range.",
+            entry_reason,
         )
         if not in_range:
-            reason = (
-                "LTP is below the planned entry price."
-                if ltp < planned_entry
-                else "LTP is above the permitted entry range."
-            )
-            return finish("WAITING", reason)
+            return finish("WAITING", entry_reason)
 
+        stage = "EXECUTION"
+        execution_attempted = True
         try:
             execution = self.entry_executor.execute(
                 trade_id,
                 paper_fill_price=ltp,
             )
         except Exception as exc:
+            result["unexpected_exception"] = True
             logger.exception("PAPER entry execution failed for %s", symbol)
             return finish("PROCESSING_ERROR", f"Entry execution failed: {exc}")
 
@@ -806,6 +1111,7 @@ class WatchlistEntryService:
             )
 
         result["order_id"] = order_id
+        stage = "RECONCILIATION"
         try:
             reconciliation = self._reconcile_entry(
                 trade_id=trade_id,
@@ -813,6 +1119,7 @@ class WatchlistEntryService:
                 fallback_fill_price=ltp,
             )
         except Exception as exc:
+            result["unexpected_exception"] = True
             logger.exception(
                 "PAPER entry reconciliation failed for %s, order %s",
                 symbol,
@@ -847,7 +1154,19 @@ class WatchlistEntryService:
             }
 
         try:
+            evaluation_id = uuid.uuid4().hex
+            logger.info(
+                "WATCHLIST_ENTRY EVALUATION_START evaluation_id=%s "
+                "watchlist_lookup_method=watchlist_repo.fetch_all",
+                evaluation_id,
+            )
             watchlist = self.watchlist_repo.fetch_all()
+            logger.info(
+                "WATCHLIST_ENTRY WATCHLIST_LOOKUP evaluation_id=%s "
+                "method=watchlist_repo.fetch_all returned_records=%s",
+                evaluation_id,
+                len(watchlist),
+            )
 
             watchlist = [
                 self._as_dict(item)
@@ -855,6 +1174,14 @@ class WatchlistEntryService:
             ]
 
             # Evaluate every Watchlist record except archived records.
+            archived_count = sum(
+                1 for item in watchlist
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("status") or "").strip().upper()
+                    == "ARCHIVED"
+                )
+            )
             watchlist = [
                 item
                 for item in watchlist
@@ -867,6 +1194,13 @@ class WatchlistEntryService:
 
             trade_map = self._get_active_trade_map()
             valid_plan_ids = self._get_valid_plan_ids()
+            logger.info(
+                "WATCHLIST_ENTRY PLAN_LOOKUP evaluation_id=%s "
+                "method=swing_plan_repo.get_valid_approved_plan_ids "
+                "returned_plan_ids=%s",
+                evaluation_id,
+                len(valid_plan_ids),
+            )
 
             results = []
 
@@ -876,11 +1210,17 @@ class WatchlistEntryService:
                         watchlist_item=item,
                         trade_map=trade_map,
                         valid_plan_ids=valid_plan_ids,
+                        evaluation_id=evaluation_id,
                     )
                 except Exception as exc:
                     logger.exception(
-                        "Unexpected Watchlist evaluation error for %s",
+                        "WATCHLIST_ENTRY unexpected evaluation error "
+                        "evaluation_id=%s symbol=%s exception_type=%s "
+                        "exception_message=%s",
+                        evaluation_id,
                         item.get("symbol") if isinstance(item, dict) else "UNKNOWN",
+                        type(exc).__name__,
+                        str(exc),
                     )
 
                     result = {
@@ -895,7 +1235,39 @@ class WatchlistEntryService:
                         "status": "PROCESSING_ERROR",
                         "reason": str(exc),
                         "validations": self._new_validations(),
+                        "trade_lookup_attempted": bool(
+                            isinstance(item, dict)
+                            and self._normalise_symbol(item.get("symbol"))
+                        ),
+                        "trade_linked": False,
+                        "quote_request_attempted": False,
+                        "quote_retrieval_status": "NOT_ATTEMPTED",
+                        "execution_attempted": False,
+                        "unexpected_exception": True,
+                        "early_exit": True,
+                        "early_exit_stage": "UNEXPECTED_EXCEPTION",
                     }
+                    for validation in result["validations"].values():
+                        validation["reason"] = (
+                            "Not checked because an unexpected exception "
+                            f"stopped processing: {exc}"
+                        )
+                    logger.error(
+                        "WATCHLIST_ENTRY PIPELINE_STOP evaluation_id=%s "
+                        "symbol=%s stopped_at=UNEXPECTED_EXCEPTION "
+                        "condition=%s subsequent_stages_not_run=%s "
+                        "final_status=PROCESSING_ERROR",
+                        evaluation_id,
+                        result["symbol"],
+                        str(exc),
+                        [
+                            "remaining validations",
+                            "quote retrieval",
+                            "entry-range validation",
+                            "execution",
+                            "reconciliation",
+                        ],
+                    )
                     self._log_stock_result(result)
 
                 results.append(result)
@@ -907,6 +1279,7 @@ class WatchlistEntryService:
 
             summary = {
                 "total": len(results),
+                "total_records": len(results),
                 "fully_evaluated": sum(
                     1 for item in results
                     if (
@@ -939,12 +1312,91 @@ class WatchlistEntryService:
                         "EXECUTION_FAILED",
                     }
                 ),
+                "trade_lookup_attempted": sum(
+                    1 for item in results
+                    if item.get("trade_lookup_attempted")
+                ),
+                "trade_linked": sum(
+                    1 for item in results
+                    if item.get("trade_linked")
+                ),
+                "trade_not_linked": sum(
+                    1 for item in results
+                    if (
+                        item.get("trade_lookup_attempted")
+                        and not item.get("trade_linked")
+                    )
+                ),
+                "quote_requests_attempted": sum(
+                    1 for item in results
+                    if item.get("quote_request_attempted")
+                ),
+                "quote_retrieval_successful": sum(
+                    1 for item in results
+                    if (
+                        item.get("quote_request_attempted")
+                        and item.get("quote_retrieval_status") == "SUCCESS"
+                    )
+                ),
+                "quote_retrieval_failed": sum(
+                    1 for item in results
+                    if (
+                        item.get("quote_request_attempted")
+                        and item.get("quote_retrieval_status") == "FAILED"
+                    )
+                ),
+                "quote_validation_passed": sum(
+                    1 for item in results
+                    if (
+                        (item.get("validations") or {})
+                        .get("quote_valid", {})
+                        .get("status") == "PASSED"
+                    )
+                ),
+                "quote_validation_failed": sum(
+                    1 for item in results
+                    if (
+                        (item.get("validations") or {})
+                        .get("quote_valid", {})
+                        .get("status") == "FAILED"
+                    )
+                ),
+                "entry_range_matched": sum(
+                    1 for item in results
+                    if (
+                        (item.get("validations") or {})
+                        .get("entry_range_match", {})
+                        .get("status") == "PASSED"
+                    )
+                ),
+                "entry_range_mismatched": sum(
+                    1 for item in results
+                    if (
+                        (item.get("validations") or {})
+                        .get("entry_range_match", {})
+                        .get("status") == "FAILED"
+                    )
+                ),
+                "early_exits": sum(
+                    1 for item in results
+                    if (
+                        not item.get("quote_request_attempted")
+                        and item.get("status") != "EXECUTED"
+                    )
+                ),
+                "archived_records_excluded": archived_count,
             }
             logger.info(
                 "WATCHLIST_ENTRY evaluation_summary "
                 "total_records=%s fully_evaluated=%s executed=%s "
                 "waiting=%s already_active=%s pending_reconciliation=%s "
-                "skipped=%s errors=%s",
+                "skipped=%s errors=%s trade_lookup_attempted=%s "
+                "trade_linked=%s trade_not_linked=%s "
+                "quote_requests_attempted=%s quote_retrieval_successful=%s "
+                "quote_retrieval_failed=%s quote_validation_passed=%s "
+                "quote_validation_failed=%s entry_range_matched=%s "
+                "entry_range_mismatched=%s early_exits=%s "
+                "archived_records_excluded=%s",
                 summary["total"],
                 summary["fully_evaluated"],
                 summary["executed"],
@@ -953,7 +1405,35 @@ class WatchlistEntryService:
                 summary["pending_reconciliation"],
                 summary["skipped"],
                 summary["errors"],
+                summary["trade_lookup_attempted"],
+                summary["trade_linked"],
+                summary["trade_not_linked"],
+                summary["quote_requests_attempted"],
+                summary["quote_retrieval_successful"],
+                summary["quote_retrieval_failed"],
+                summary["quote_validation_passed"],
+                summary["quote_validation_failed"],
+                summary["entry_range_matched"],
+                summary["entry_range_mismatched"],
+                summary["early_exits"],
+                summary["archived_records_excluded"],
             )
+
+            internal_result_fields = (
+                "trade_lookup_attempted",
+                "trade_linked",
+                "quote_request_attempted",
+                "execution_attempted",
+                "unexpected_exception",
+                "early_exit",
+                "early_exit_stage",
+                "quote_response_type",
+                "quote_provider_status",
+                "quote_retrieval_duration_ms",
+            )
+            for item in results:
+                for field in internal_result_fields:
+                    item.pop(field, None)
 
             return {
                 "success": True,

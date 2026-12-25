@@ -18,9 +18,9 @@
 
 <section class="panel">
     <h2>Capital Overview</h2>
-    <p>Total capital: {{ money(settings.total_capital) }}</p>
-    <p>Maximum swing capital: {{ money(settings.max_swing_capital) }}</p>
-    <p>Available swing capital: {{ money(settings.available_swing_capital) }}</p>
-    <p>Used swing capital: {{ money(used_capital) }}</p>
+    <p>Total capital: {{ money(settings.total_capital) | replace('â‚¹', '₹') }}</p>
+    <p>Maximum swing capital: {{ money(settings.max_swing_capital) | replace('â‚¹', '₹') }}</p>
+    <p>Available swing capital: {{ money(settings.available_swing_capital) | replace('â‚¹', '₹') }}</p>
+    <p>Used swing capital: {{ money(used_capital) | replace('â‚¹', '₹') }}</p>
 </section>
 {% endblock %}

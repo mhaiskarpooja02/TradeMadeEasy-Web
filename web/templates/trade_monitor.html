@@ -4,34 +4,70 @@
 <section class="panel">
     <h2>Trade Monitor</h2>
     <p class="note">
-        This page is prepared for independent PAPER trade monitoring. Monitor-only
-        backend controls are not implemented yet. The legacy full scheduler is
-        intentionally not connected to these controls.
+        Monitor-only controls run PAPER READY-entry retracement checks and
+        OPEN/PARTIAL exit monitoring. They do not start the full scheduler,
+        scanner, or DecisionRunner.
     </p>
 
     <div class="kpis">
-        <div class="panel"><small>Monitor status</small><h2>NOT IMPLEMENTED</h2></div>
-        <div class="panel"><small>Last monitoring cycle</small><h2>Not available</h2></div>
-        <div class="panel"><small>Next monitoring cycle</small><h2>Not available</h2></div>
+        <div class="panel">
+            <small>Monitor status</small>
+            <h2 id="monitorState">{{ monitor_status.state }}</h2>
+        </div>
+        <div class="panel">
+            <small>Last monitoring cycle</small>
+            <h2 id="lastCycle">{{ monitor_status.last_cycle_finished_at or "Not available" }}</h2>
+        </div>
+        <div class="panel">
+            <small>Next monitoring cycle</small>
+            <h2 id="nextCycle">{{ monitor_status.next_cycle_at or "Not available" }}</h2>
+        </div>
     </div>
 
-    <button type="button" disabled title="Monitor-only backend controls are not implemented">
+    <button
+        type="button"
+        id="startMonitor"
+        {% if monitor_status.state in ("STARTING", "RUNNING", "STOPPING") %}disabled{% endif %}
+    >
         Start Trade Monitor
     </button>
-    <button type="button" disabled title="Monitor-only backend controls are not implemented">
+    <button
+        type="button"
+        id="stopMonitor"
+        {% if monitor_status.state not in ("STARTING", "RUNNING") %}disabled{% endif %}
+    >
         Stop Trade Monitor
     </button>
 
-    <p role="status" class="note">
-        Start/Stop controls will be enabled after monitor-only scheduler endpoints
-        are implemented. No scheduler job is started from this page.
+    <p id="monitorMessage" role="status" aria-live="polite" class="note">
+        PAPER-only · {{ monitor_status.last_result.status if monitor_status.last_result else "Ready" }}
+        {% if monitor_status.error %} · {{ monitor_status.error }}{% endif %}
     </p>
+</section>
+
+<section class="panel">
+    <h2>READY Trades — Retracement Monitoring</h2>
+    <div class="tablewrap">
+        <table data-table data-filter-column="4">
+            <thead><tr><th>ID</th><th>Symbol</th><th>Side</th><th>Planned Entry</th><th>Status</th></tr></thead>
+            <tbody>
+                {% for trade in ready_trades %}
+                <tr>
+                    <td>{{ trade.id }}</td><td>{{ trade.symbol }}</td><td>{{ trade.side }}</td>
+                    <td>{{ trade.planned_entry }}</td><td>{{ trade.status }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="empty">No READY trades to monitor.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
 </section>
 
 <section class="panel">
     <h2>OPEN and PARTIAL Trades</h2>
     <div class="tablewrap">
-        <table>
+        <table data-table data-filter-column="5">
             <thead><tr><th>ID</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Remaining Qty</th><th>Status</th></tr></thead>
             <tbody>
                 {% for trade in active_trades %}
@@ -46,4 +82,75 @@
         </table>
     </div>
 </section>
+
+<script>
+    (() => {
+        const state = document.getElementById("monitorState");
+        const lastCycle = document.getElementById("lastCycle");
+        const nextCycle = document.getElementById("nextCycle");
+        const message = document.getElementById("monitorMessage");
+        const startButton = document.getElementById("startMonitor");
+        const stopButton = document.getElementById("stopMonitor");
+        let displayedCycle = {{ (monitor_status.last_cycle_finished_at or "")|tojson }};
+
+        function renderStatus(status) {
+            state.textContent = status.state || "UNKNOWN";
+            lastCycle.textContent = status.last_cycle_finished_at || "Not available";
+            nextCycle.textContent = status.next_cycle_at || "Not available";
+            if (
+                status.last_cycle_finished_at &&
+                status.last_cycle_finished_at !== displayedCycle
+            ) {
+                window.location.reload();
+                return;
+            }
+            displayedCycle = status.last_cycle_finished_at || displayedCycle;
+            startButton.disabled = ["STARTING", "RUNNING", "STOPPING"].includes(status.state);
+            stopButton.disabled = !["STARTING", "RUNNING"].includes(status.state);
+            if (status.last_result) {
+                message.textContent = `PAPER-only · ${status.last_result.status || "Cycle finished"}`;
+                const reason = status.error || status.last_result.reason;
+                if (reason) message.textContent += ` · ${reason}`;
+            } else if (status.error) {
+                message.textContent = `PAPER-only · ${status.error}`;
+            } else {
+                message.textContent = "PAPER-only · Ready";
+            }
+        }
+
+        async function refreshStatus() {
+            try {
+                const response = await fetch("/api/trade-monitor/status", {
+                    cache: "no-store"
+                });
+                if (!response.ok) throw new Error(`Status request failed (${response.status}).`);
+                renderStatus(await response.json());
+            } catch (error) {
+                message.textContent = `Monitor status unavailable: ${error.message}`;
+            }
+        }
+
+        async function sendAction(action) {
+            startButton.disabled = true;
+            stopButton.disabled = true;
+            try {
+                const response = await fetch(`/api/trade-monitor/${action}`, {
+                    method: "POST"
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.detail || `Request failed (${response.status}).`);
+                renderStatus(result);
+                if (result.message) message.textContent = result.message;
+            } catch (error) {
+                message.textContent = `Could not ${action} monitor: ${error.message}`;
+            } finally {
+                refreshStatus();
+            }
+        }
+
+        startButton.addEventListener("click", () => sendAction("start"));
+        stopButton.addEventListener("click", () => sendAction("stop"));
+        window.setInterval(refreshStatus, 5000);
+    })();
+</script>
 {% endblock %}

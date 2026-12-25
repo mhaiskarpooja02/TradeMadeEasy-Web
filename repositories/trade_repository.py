@@ -56,6 +56,7 @@ class TradeRepository:
             "exit_proceeds": "REAL NOT NULL DEFAULT 0",
             "exit_reason": "TEXT",
             "closed_on": "TEXT",
+            "invalid_reason": "TEXT",
         }
 
         with closing(self._connect()) as conn:
@@ -144,6 +145,130 @@ class TradeRepository:
             )
             conn.commit()
             return cursor.lastrowid
+
+    def fetch_by_swing_plan_id(self, swing_plan_id):
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM {self.TABLE}
+                WHERE swing_plan_id = ?
+                ORDER BY id
+                """,
+                (swing_plan_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def fetch_by_symbol(self, symbol):
+        normalized_symbol = str(symbol or "").strip().upper()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM {self.TABLE}
+                WHERE UPPER(symbol) = ?
+                ORDER BY id
+                """,
+                (normalized_symbol,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_ready_trade_for_plan(self, trade):
+        symbol = str(trade.get("symbol") or "").strip().upper()
+        swing_plan_id = trade.get("swing_plan_id")
+        if not symbol:
+            raise ValueError("Trade symbol cannot be empty.")
+        if swing_plan_id is None:
+            raise ValueError("A swing plan ID is required for a READY trade.")
+        if str(trade.get("status") or "READY").strip().upper() != "READY":
+            raise ValueError("Only READY trades can be created by this method.")
+
+        columns = (
+            "swing_plan_id", "symbol", "side", "entry", "sl",
+            "trailing_sl", "target", "qty", "initial_qty",
+            "remaining_qty", "position_value", "risk_amount",
+            "planned_entry", "first_entry_time", "confidence",
+            "status", "hold_mode", "entry_day", "created_on", "updated_at",
+            "atr",
+        )
+        values = {
+            "swing_plan_id": swing_plan_id,
+            "symbol": symbol,
+            "side": trade.get("side", "BUY"),
+            "entry": trade.get("entry"),
+            "sl": trade["sl"],
+            "trailing_sl": trade.get("trailing_sl"),
+            "target": trade["target"],
+            "qty": trade["qty"],
+            "initial_qty": trade["initial_qty"],
+            "remaining_qty": trade.get("remaining_qty", trade["qty"]),
+            "position_value": trade["position_value"],
+            "risk_amount": trade.get("risk_amount"),
+            "planned_entry": trade.get("planned_entry", trade.get("entry")),
+            "first_entry_time": trade.get("first_entry_time"),
+            "confidence": trade.get("confidence", 0),
+            "status": "READY",
+            "hold_mode": trade.get("hold_mode", 0),
+            "entry_day": trade.get("entry_day"),
+            "created_on": trade.get("created_on"),
+            "updated_at": trade.get("updated_at"),
+            "atr": trade.get("atr"),
+        }
+
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                f"""
+                SELECT id, symbol, status
+                FROM {self.TABLE}
+                WHERE swing_plan_id = ?
+                ORDER BY id
+                """,
+                (swing_plan_id,),
+            ).fetchall()
+            if len(existing) > 1:
+                raise RuntimeError(
+                    "Multiple trades are already linked to this swing plan."
+                )
+            if existing:
+                row = existing[0]
+                if str(row["symbol"] or "").strip().upper() != symbol:
+                    raise RuntimeError(
+                        "Existing trade symbol does not match its swing plan."
+                    )
+                conn.rollback()
+                return {
+                    "trade_id": row["id"],
+                    "created": False,
+                    "status": row["status"],
+                }
+
+            placeholders = ",".join("?" for _ in self.ACTIVE_STATUSES)
+            active = conn.execute(
+                f"""
+                SELECT id
+                FROM {self.TABLE}
+                WHERE UPPER(symbol) = ?
+                  AND status IN ({placeholders})
+                LIMIT 1
+                """,
+                (symbol, *self.ACTIVE_STATUSES),
+            ).fetchone()
+            if active:
+                conn.rollback()
+                return None
+
+            cursor = conn.execute(
+                f"""
+                INSERT INTO {self.TABLE} ({", ".join(columns)})
+                VALUES ({", ".join("?" for _ in columns)})
+                """,
+                [values[column] for column in columns],
+            )
+            conn.commit()
+            return {
+                "trade_id": cursor.lastrowid,
+                "created": True,
+                "status": "READY",
+            }
 
     def fetch_by_id(self, trade_id):
         with closing(self._connect()) as conn:
@@ -274,29 +399,51 @@ class TradeRepository:
             conn.commit()
         return cursor.rowcount == 1
 
+    def restore_ready_if_entry_in_progress(self, trade_id):
+        """Restore READY only after the caller verifies no order was saved."""
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE {self.TABLE}
+                SET status = 'READY',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                  AND status = 'ENTRY_IN_PROGRESS'
+                """,
+                (trade_id,),
+            )
+            conn.commit()
+        return cursor.rowcount == 1
+
     def mark_confirmed(self, trade_id):
         trade = self.fetch_by_id(trade_id)
         return bool(trade and trade.get("status") == "READY")
 
     def invalidate_trade(self, trade_id, reason):
-        self.logger.warning(
-            "Trade %s invalidated: %s",
-            trade_id,
-            reason,
-        )
-
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 f"""
                 UPDATE {self.TABLE}
                 SET status = 'INVALID',
+                    invalid_reason = ?,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ? AND status = 'READY'
                 """,
-                (trade_id,),
+                (
+                    str(reason or "").strip()
+                    or "Invalidated READY trade.",
+                    trade_id,
+                ),
             )
             conn.commit()
-            return cursor.rowcount == 1
+            updated = cursor.rowcount == 1
+        if updated:
+            self.logger.warning(
+                "Trade %s invalidated: %s",
+                trade_id,
+                reason,
+            )
+        return updated
 
     def update_sl(self, trade_id, stop_loss, trailing_sl=None):
         # Never modify the original SL.

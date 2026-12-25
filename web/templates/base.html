@@ -1,370 +1,48 @@
-
 <!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ title }} | TradeMadeEasy</title>
-    <link rel="stylesheet" href="{{ url_for('static', path='/style.css') }}">
-
-    <style>
-        * { box-sizing: border-box; }
-
-        body {
-            margin: 0;
-            background: #f4f6fa;
-        }
-
-        .app-shell {
-            display: flex;
-            min-height: 100vh;
-        }
-
-        .sidebar {
-            width: 250px;
-            flex-shrink: 0;
-            background: #172338;
-            color: #fff;
-            display: flex;
-            flex-direction: column;
-            transition: width .2s ease;
-            min-height: 100vh;
-        }
-
-        .sidebar-brand {
-            padding: 22px 18px;
-            font-size: 19px;
-            font-weight: 700;
-            border-bottom: 1px solid #304057;
-            white-space: nowrap;
-        }
-
-        .sidebar-nav {
-            padding: 14px 10px;
-            flex: 1;
-        }
-
-        .nav-group {
-            margin-bottom: 12px;
-        }
-
-        .nav-primary {
-            margin-bottom: 12px;
-        }
-
-        .nav-group summary {
-            padding: 10px;
-            color: #91a2bb;
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 1px;
-            cursor: pointer;
-            list-style: none;
-        }
-
-        .nav-group summary::-webkit-details-marker {
-            display: none;
-        }
-
-        .nav-group summary::after {
-            content: "⌄";
-            float: right;
-        }
-
-        .nav-group:not([open]) summary::after {
-            content: "›";
-        }
-
-        .nav-link {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 11px 12px;
-            margin: 3px 0;
-            border-radius: 7px;
-            color: #d0d9e7;
-            text-decoration: none;
-            font-size: 14px;
-            white-space: nowrap;
-        }
-
-        .nav-link:hover {
-            background: #293a54;
-            color: #fff;
-        }
-
-        .nav-link.active {
-            background: #315b91;
-            color: #fff;
-            font-weight: 600;
-        }
-
-        .nav-submenu {
-            margin: 3px 0;
-        }
-
-        .nav-submenu > summary {
-            cursor: pointer;
-            list-style: none;
-        }
-
-        .nav-submenu > summary::-webkit-details-marker {
-            display: none;
-        }
-
-        .nav-parent::after {
-            content: "+";
-            margin-left: auto;
-            font-size: 17px;
-        }
-
-        .nav-submenu[open] > .nav-parent::after {
-            content: "−";
-        }
-
-        .nav-submenu-items {
-            margin-left: 12px;
-            padding-left: 8px;
-            border-left: 1px solid #40516a;
-        }
-
-        .nav-icon {
-            width: 20px;
-            text-align: center;
-            font-size: 17px;
-            flex-shrink: 0;
-        }
-
-        .sidebar-bottom {
-            padding: 14px;
-            border-top: 1px solid #304057;
-            color: #91a2bb;
-            font-size: 11px;
-        }
-
-        .main-area {
-            flex: 1;
-            min-width: 0;
-        }
-
-        .topbar {
-            height: 58px;
-            background: #fff;
-            border-bottom: 1px solid #e1e6ee;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: 0 22px;
-        }
-
-        .menu-toggle {
-            border: 0;
-            background: transparent;
-            font-size: 23px;
-            cursor: pointer;
-            color: #26364d;
-        }
-
-        .safety {
-            color: #8a5b13;
-            background: #fff3d8;
-            padding: 6px 10px;
-            border-radius: 5px;
-            font-size: 11px;
-            font-weight: 700;
-        }
-
-        .main-content {
-            padding: 24px;
-        }
-
-        .content-heading {
-            display: flex;
-            justify-content: space-between;
-            align-items: flex-start;
-            gap: 15px;
-            margin-bottom: 22px;
-        }
-
-        .content-heading h1 {
-            margin: 5px 0;
-        }
-
-        .content-heading p {
-            margin: 5px 0;
-            color: #718096;
-        }
-
-        .page-footer {
-            padding: 22px 0;
-            color: #8490a0;
-            font-size: 12px;
-        }
-
-        .app-shell.collapsed .sidebar {
-            width: 72px;
-        }
-
-        .app-shell.collapsed .sidebar-brand {
-            font-size: 0;
-            padding: 22px 10px;
-            text-align: center;
-        }
-
-        .app-shell.collapsed .sidebar-brand::after {
-            content: "TM";
-            font-size: 18px;
-        }
-
-        .app-shell.collapsed .nav-group summary {
-            font-size: 0;
-            text-align: center;
-        }
-
-        .app-shell.collapsed .nav-group summary::after {
-            display: none;
-        }
-
-        .app-shell.collapsed .nav-parent::after {
-            display: none;
-        }
-
-        .app-shell.collapsed .nav-submenu-items {
-            margin-left: 0;
-            padding-left: 0;
-            border-left: 0;
-        }
-
-        .app-shell.collapsed .nav-link {
-            justify-content: center;
-            padding: 12px 5px;
-        }
-
-        .app-shell.collapsed .nav-label,
-        .app-shell.collapsed .sidebar-bottom {
-            display: none;
-        }
-
-        .mobile-overlay {
-            display: none;
-        }
-
-        @media (max-width: 800px) {
-            .sidebar {
-                position: fixed;
-                z-index: 1000;
-                left: -260px;
-                top: 0;
-                height: 100vh;
-                width: 250px;
-            }
-
-            .app-shell.mobile-open .sidebar {
-                left: 0;
-            }
-
-            .app-shell.collapsed .sidebar {
-                width: 250px;
-            }
-
-            .app-shell.collapsed .sidebar-brand {
-                font-size: 19px;
-                text-align: left;
-            }
-
-            .app-shell.collapsed .sidebar-brand::after {
-                content: none;
-            }
-
-            .app-shell.collapsed .nav-group summary {
-                font-size: 11px;
-                text-align: left;
-            }
-
-            .app-shell.collapsed .nav-link {
-                justify-content: flex-start;
-                padding: 11px 12px;
-            }
-
-            .app-shell.collapsed .nav-label,
-            .app-shell.collapsed .sidebar-bottom {
-                display: block;
-            }
-
-            .app-shell.mobile-open .mobile-overlay {
-                display: block;
-                position: fixed;
-                inset: 0;
-                background: #0008;
-                z-index: 999;
-            }
-
-            .main-content {
-                padding: 16px;
-            }
-        }
-    </style>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', path='/style.css') }}?v=layout-repair-1">
+    <script defer src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 </head>
-
 <body>
 <div class="app-shell" id="appShell">
-
     <aside class="sidebar">
         <div class="sidebar-brand">TradeMadeEasy</div>
-
-        <nav class="sidebar-nav">
+        <nav class="sidebar-nav" aria-label="Primary navigation">
             {% for group in nav_groups %}
             {% if group.get("kind") == "primary" %}
             <div class="nav-primary">
                 {% for item in group["items"] %}
                     {% if item.get("items") %}
                     <details class="nav-submenu" {% if active in item["keys"] %}open{% endif %}>
-                        <summary
-                            class="nav-link nav-parent {% if active in item['keys'] %}active{% endif %}"
-                            title="{{ item.label }}"
-                        >
-                            <span class="nav-icon">{{ item.icon }}</span>
+                        <summary class="nav-link nav-parent {% if active in item['keys'] %}active{% endif %}" title="{{ item.label }}">
+                            <span class="nav-icon" aria-hidden="true">{{ item.icon }}</span>
                             <span class="nav-label">{{ item.label }}</span>
                         </summary>
                         <div class="nav-submenu-items">
                             {% for child in item["items"] %}
-                            <a href="{{ child.url }}"
-                               class="nav-link {% if active == child.key %}active{% endif %}"
-                               title="{{ child.label }}">
-                                <span class="nav-icon">{{ child.icon }}</span>
+                            <a href="{{ child.url }}" class="nav-link {% if active == child.key %}active{% endif %}" title="{{ child.label }}">
+                                <span class="nav-icon" aria-hidden="true">{{ child.icon }}</span>
                                 <span class="nav-label">{{ child.label }}</span>
                             </a>
                             {% endfor %}
                         </div>
                     </details>
                     {% else %}
-                    <a href="{{ item.url }}"
-                       class="nav-link {% if active == item.key %}active{% endif %}"
-                       title="{{ item.label }}">
-                        <span class="nav-icon">{{ item.icon }}</span>
+                    <a href="{{ item.url }}" class="nav-link {% if active == item.key %}active{% endif %}" title="{{ item.label }}">
+                        <span class="nav-icon" aria-hidden="true">{{ item.icon }}</span>
                         <span class="nav-label">{{ item.label }}</span>
                     </a>
                     {% endif %}
                 {% endfor %}
             </div>
-            {% else %}
-            <details class="nav-group"
-                     {% if active in group["keys"] %}open{% endif %}>
-                <summary>{{ group.label }}</summary>
-
-                {% for item in group["items"] %}
-                <a href="{{ item.url }}"
-                   class="nav-link {% if active == item.key %}active{% endif %}"
-                   title="{{ item.label }}">
-                    <span class="nav-icon">{{ item.icon }}</span>
-                    <span class="nav-label">{{ item.label }}</span>
-                </a>
-                {% endfor %}
-            </details>
             {% endif %}
             {% endfor %}
         </nav>
-
         <div class="sidebar-bottom">
             Local Web Application<br>
             Trading engine OFF
@@ -375,18 +53,16 @@
 
     <section class="main-area">
         <header class="topbar">
-            <button class="menu-toggle"
-                    type="button"
-                    onclick="toggleSidebar()"
-                    title="Toggle navigation">☰</button>
-
+            <button class="menu-toggle" type="button" onclick="toggleSidebar()" title="Toggle navigation" aria-label="Toggle navigation">
+                <span aria-hidden="true">&#9776;</span>
+            </button>
             <span class="safety">READ-ONLY MIGRATION</span>
         </header>
 
         <main class="main-content">
             <div class="content-heading">
                 <div>
-                    <small>TRADEMADEEASY · WEB MIGRATION</small>
+                    <small>TRADEMADEEASY · WEB WORKSPACE</small>
                     <h1>{{ title }}</h1>
                     <p>{{ description }}</p>
                 </div>
@@ -408,12 +84,6 @@
     function toggleSidebar() {
         if (window.innerWidth <= 800) {
             shell.classList.toggle("mobile-open");
-        } else {
-            shell.classList.toggle("collapsed");
-            localStorage.setItem(
-                "tme-sidebar-collapsed",
-                shell.classList.contains("collapsed")
-            );
         }
     }
 
@@ -421,12 +91,160 @@
         shell.classList.remove("mobile-open");
     }
 
-    if (
-        window.innerWidth > 800 &&
-        localStorage.getItem("tme-sidebar-collapsed") === "true"
-    ) {
-        shell.classList.add("collapsed");
+    function synchronizeOperationNavigation() {
+        document.querySelectorAll(".nav-submenu").forEach((submenu) => {
+            submenu.open = Boolean(
+                submenu.querySelector(".nav-link.active")
+            );
+        });
     }
+
+    synchronizeOperationNavigation();
+
+    function initializeReusableTables() {
+        document.querySelectorAll("table[data-table]").forEach((table) => {
+            if (table.dataset.enhanced === "true") return;
+            table.dataset.enhanced = "true";
+
+            const wrapper = table.closest(".tablewrap") || table.parentElement;
+            const toolbar = document.createElement("div");
+            toolbar.className = "table-toolbar";
+            toolbar.innerHTML = `
+                <input class="form-control search-box" type="search" placeholder="Search table" aria-label="Search table">
+                <select class="form-select filter-box" aria-label="Filter table">
+                    <option value="">All values</option>
+                </select>
+                <select class="form-select page-size" aria-label="Rows per page">
+                    <option value="10">10 rows</option>
+                    <option value="25" selected>25 rows</option>
+                    <option value="50">50 rows</option>
+                    <option value="100">100 rows</option>
+                </select>`;
+
+            const footer = document.createElement("div");
+            footer.className = "table-footer";
+            footer.innerHTML = `
+                <span class="table-range" aria-live="polite"></span>
+                <div class="d-flex align-items-center gap-2">
+                    <button type="button" class="btn btn-sm btn-outline-secondary table-previous">Previous</button>
+                    <button type="button" class="btn btn-sm btn-outline-secondary table-next">Next</button>
+                </div>`;
+
+            wrapper.before(toolbar);
+            wrapper.after(footer);
+
+            let currentPage = 1;
+            let sortColumn = -1;
+            let sortDirection = "asc";
+
+            const search = toolbar.querySelector(".search-box");
+            const filter = toolbar.querySelector(".filter-box");
+            const pageSize = toolbar.querySelector(".page-size");
+            const range = footer.querySelector(".table-range");
+            const previous = footer.querySelector(".table-previous");
+            const next = footer.querySelector(".table-next");
+            const tbody = table.tBodies[0];
+            const filterColumn = Number(table.dataset.filterColumn || -1);
+
+            const headers = Array.from(table.tHead ? table.tHead.rows[0].cells : []);
+            headers.forEach((header, index) => {
+                header.classList.add("table-sort-header");
+                header.setAttribute("role", "button");
+                header.tabIndex = 0;
+                header.addEventListener("click", () => sortBy(index));
+                header.addEventListener("keydown", (event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        sortBy(index);
+                    }
+                });
+            });
+
+            function refreshFilterValues() {
+                if (filterColumn < 0) {
+                    filter.hidden = true;
+                    return;
+                }
+                const values = new Set();
+                Array.from(tbody.rows).forEach((row) => {
+                    const cell = row.cells[filterColumn];
+                    if (cell) values.add(cell.textContent.trim());
+                });
+                filter.innerHTML = '<option value="">All values</option>';
+                Array.from(values).filter(Boolean).sort().forEach((value) => {
+                    const option = document.createElement("option");
+                    option.value = value;
+                    option.textContent = value;
+                    filter.appendChild(option);
+                });
+            }
+
+            function sortBy(index) {
+                sortDirection = sortColumn === index && sortDirection === "asc" ? "desc" : "asc";
+                sortColumn = index;
+                headers.forEach((header, headerIndex) => {
+                    header.classList.remove("sort-asc", "sort-desc");
+                    if (headerIndex === index) header.classList.add(`sort-${sortDirection}`);
+                });
+                render();
+            }
+
+            function render() {
+                const rows = Array.from(tbody.rows).filter((row) => !row.querySelector(".empty"));
+                const query = search.value.trim().toLowerCase();
+                let visible = rows.filter((row) =>
+                    (!query || row.textContent.toLowerCase().includes(query)) &&
+                    (filterColumn < 0 || !filter.value || (row.cells[filterColumn]?.textContent.trim() === filter.value))
+                );
+
+                if (sortColumn >= 0) {
+                    visible.sort((a, b) => {
+                        const left = a.cells[sortColumn]?.textContent.trim() || "";
+                        const right = b.cells[sortColumn]?.textContent.trim() || "";
+                        const leftNumber = Number(left.replace(/,/g, ""));
+                        const rightNumber = Number(right.replace(/,/g, ""));
+                        const comparison = Number.isFinite(leftNumber) && Number.isFinite(rightNumber)
+                            ? leftNumber - rightNumber
+                            : left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
+                        return sortDirection === "asc" ? comparison : -comparison;
+                    });
+                }
+
+                const size = Number(pageSize.value);
+                const pageCount = Math.max(1, Math.ceil(visible.length / size));
+                currentPage = Math.min(currentPage, pageCount);
+                const start = (currentPage - 1) * size;
+                const end = Math.min(start + size, visible.length);
+
+                rows.forEach((row) => { row.hidden = true; });
+                visible.slice(start, end).forEach((row) => { row.hidden = false; });
+
+                const emptyRow = Array.from(tbody.rows).find((row) => row.querySelector(".empty"));
+                if (emptyRow) emptyRow.hidden = visible.length > 0;
+
+                range.textContent = visible.length ? `${start + 1}-${end} of ${visible.length}` : "0-0 of 0";
+                previous.disabled = currentPage <= 1;
+                next.disabled = currentPage >= pageCount;
+            }
+
+            search.addEventListener("input", () => { currentPage = 1; render(); });
+            filter.addEventListener("change", () => { currentPage = 1; render(); });
+            pageSize.addEventListener("change", () => { currentPage = 1; render(); });
+            previous.addEventListener("click", () => { currentPage--; render(); });
+            next.addEventListener("click", () => { currentPage++; render(); });
+            refreshFilterValues();
+
+            const observer = new MutationObserver(() => {
+                refreshFilterValues();
+                currentPage = 1;
+                render();
+            });
+            observer.observe(tbody, { childList: true });
+            render();
+        });
+    }
+
+    initializeReusableTables();
 </script>
 </body>
 </html>

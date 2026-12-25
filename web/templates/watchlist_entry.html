@@ -16,28 +16,89 @@
                 onclick="evaluateWatchlistEntries()"
                 style="padding: 11px 20px; cursor: pointer;"
             >
-                âš¡ Check Entry Conditions & Execute Eligible Trades
+                Evaluate Entries
             </button>
 
             <span id="entryProcessing" class="note" style="margin-left: 12px;">
                 Manual evaluation
             </span>
+            <button
+                id="previewCleanupBtn"
+                type="button"
+                onclick="previewWatchlistCleanup()"
+                style="padding: 11px 20px; cursor: pointer; margin-left: 12px;"
+            >
+                Clean Expired Records
+            </button>
+            <span id="cleanupProcessing" class="note" style="margin-left: 12px;">
+                Preview required before deletion
+            </span>
+        </div>
+
+        <div id="cleanupPreview" class="panel" style="display:none; margin-bottom:18px;">
+            <h3>Expired Watchlist Cleanup Preview</h3>
+            <p id="cleanupSummary" class="note" aria-live="polite"></p>
+            <div class="tablewrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Symbol</th>
+                            <th>Status</th>
+                            <th>Age</th>
+                            <th>Scan / Decision / READY Created</th>
+                            <th>Current LTP</th>
+                            <th>Planned SL</th>
+                            <th>Cleanup Reason</th>
+                        </tr>
+                    </thead>
+                    <tbody id="cleanupPreviewRows">
+                        <tr><td colspan="7" class="empty">Run a preview to find eligible records.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <button
+                id="confirmCleanupBtn"
+                type="button"
+                onclick="confirmWatchlistCleanup()"
+                style="display:none; padding: 11px 20px; cursor: pointer; margin-top: 12px;"
+            >
+                Confirm Cleanup
+            </button>
+            <div id="cleanupResults" class="note" aria-live="polite"></div>
         </div>
 
         <div id="entryResults" class="panel" style="display:none; margin-bottom:18px;">
             <h3>Entry Evaluation Results</h3>
-            <div id="entryResultsContent"></div>
+            <p id="entryEvaluationSummary" class="note" aria-live="polite"></p>
+            <div class="tablewrap">
+                <table id="entryResultsTable" data-table data-filter-column="5">
+                    <thead>
+                        <tr>
+                            <th>Symbol</th>
+                            <th>Planned Entry / Buying Price</th>
+                            <th>Current LTP</th>
+                            <th>Entry Range</th>
+                            <th>Validation Outcome</th>
+                            <th>Final Status</th>
+                            <th>Reason</th>
+                        </tr>
+                    </thead>
+                    <tbody id="entryResultsBody">
+                        <tr><td colspan="7" class="empty">No evaluation results yet.</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
 
         <p class="note">
             Review your watchlist and manually initiate entry-condition evaluation.
-            Only PAPER entries where planned entry â‰¤ LTP â‰¤ planned entry + â‚¹2 are eligible.
+            Only PAPER entries where planned entry &le; LTP &le; planned entry + &#8377;2 are eligible.
             A later evaluation retries the persisted PAPER order for ENTRY_IN_PROGRESS trades.
             If that order is missing, ambiguous, or lacks its stored fill details, review is required.
         </p>
 
         <div class="tablewrap">
-            <table>
+            <table data-table data-filter-column="4">
                 <thead>
                     <tr>
                         <th>Symbol</th>
@@ -45,6 +106,7 @@
                         <th>Bias</th>
                         <th>Score</th>
                         <th>Status</th>
+                        <th>Decision Reason</th>
                     </tr>
                 </thead>
 
@@ -57,32 +119,18 @@
                             <td>{{ item["bias"] }}</td>
                             <td>{{ item["score"] }}</td>
                             <td>{{ item["status"] }}</td>
+                            <td>{{ item.get("decision_reason") or "—" }}</td>
                         </tr>
                         {% endfor %}
                     {% else %}
                         <tr>
-                            <td colspan="5" class="empty">
+                            <td colspan="6" class="empty">
                                 No watchlist stocks available.
                             </td>
                         </tr>
                     {% endif %}
                 </tbody>
             </table>
-        </div>
-
-        <div
-            id="watchlistPagination"
-            style="display:flex; align-items:center; justify-content:flex-end; gap:10px; margin-top:12px; flex-wrap:wrap;"
-        >
-            <label for="watchlistPageSize" class="note">Rows per page</label>
-            <select id="watchlistPageSize" aria-label="Watchlist rows per page">
-                <option value="10" selected>10</option>
-                <option value="25">25</option>
-                <option value="50">50</option>
-            </select>
-            <span id="watchlistRange" class="note" aria-live="polite"></span>
-            <button id="watchlistPrevious" type="button">Previous</button>
-            <button id="watchlistNext" type="button">Next</button>
         </div>
 
     </div>
@@ -94,65 +142,28 @@
 </p>
 
 <script>
-(() => {
-    const rows = Array.from(
-        document.querySelectorAll("#watchlistRows .watchlist-row")
-    );
-    const pageSize = document.getElementById("watchlistPageSize");
-    const range = document.getElementById("watchlistRange");
-    const previous = document.getElementById("watchlistPrevious");
-    const next = document.getElementById("watchlistNext");
-    let currentPage = 1;
-
-    function renderWatchlistPage() {
-        const total = rows.length;
-        const size = Number(pageSize.value);
-        const pageCount = Math.max(1, Math.ceil(total / size));
-        currentPage = Math.min(currentPage, pageCount);
-
-        const startIndex = (currentPage - 1) * size;
-        const endIndex = Math.min(startIndex + size, total);
-
-        rows.forEach((row, index) => {
-            row.hidden = index < startIndex || index >= endIndex;
-        });
-
-        range.textContent = total
-            ? `${startIndex + 1}â€“${endIndex} of ${total}`
-            : "0â€“0 of 0";
-        previous.disabled = currentPage <= 1;
-        next.disabled = currentPage >= pageCount;
-    }
-
-    pageSize.addEventListener("change", () => {
-        currentPage = 1;
-        renderWatchlistPage();
-    });
-    previous.addEventListener("click", () => {
-        currentPage -= 1;
-        renderWatchlistPage();
-    });
-    next.addEventListener("click", () => {
-        currentPage += 1;
-        renderWatchlistPage();
-    });
-
-    renderWatchlistPage();
-})();
-
 async function evaluateWatchlistEntries() {
 
     const button = document.getElementById("evaluateEntriesBtn");
     const processing = document.getElementById("entryProcessing");
     const results = document.getElementById("entryResults");
-    const content = document.getElementById("entryResultsContent");
+    const summary = document.getElementById("entryEvaluationSummary");
+    const body = document.getElementById("entryResultsBody");
+    const dash = "\u2014";
+    const rangeSeparator = "\u2013";
 
     if (button.disabled) return;
 
     button.disabled = true;
     processing.textContent = "Evaluating watchlist stocks...";
     results.style.display = "block";
-    content.textContent = "Please wait...";
+    summary.textContent = "Please wait...";
+    body.replaceChildren();
+    const loadingRow = body.insertRow();
+    const loadingCell = loadingRow.insertCell();
+    loadingCell.colSpan = 7;
+    loadingCell.className = "empty";
+    loadingCell.textContent = "Evaluating...";
 
     try {
 
@@ -169,102 +180,70 @@ async function evaluateWatchlistEntries() {
             throw new Error(data.detail || "Entry evaluation failed.");
         }
 
-        content.replaceChildren();
+        const evaluated = Array.isArray(data.results) ? data.results : [];
+        const counts = data.summary || {};
+        summary.textContent = data.summary
+            ? `Evaluated ${counts.total || 0} \u00b7 ` +
+              `${counts.executed || 0} executed \u00b7 ` +
+              `${counts.waiting || 0} waiting \u00b7 ` +
+              `${counts.already_active || 0} already active \u00b7 ` +
+              `${counts.pending_reconciliation || 0} pending reconciliation \u00b7 ` +
+              `${counts.errors || 0} errors`
+            : (data.message || "No evaluation summary was returned.");
 
-        if (Array.isArray(data.results) && data.results.length > 0) {
-            const table = document.createElement("table");
-            const thead = document.createElement("thead");
-            const headerRow = document.createElement("tr");
-
-            [
-                "Symbol",
-                "Planned Entry",
-                "Current LTP",
-                "Entry Range",
-                "Validation Outcome",
-                "Final Status",
-                "Reason"
-            ]
-                .forEach(label => {
-                    const cell = document.createElement("th");
-                    cell.textContent = label;
-                    headerRow.appendChild(cell);
-                });
-
-            thead.appendChild(headerRow);
-            table.appendChild(thead);
-
-            const tbody = document.createElement("tbody");
-            data.results.forEach(item => {
-                const row = document.createElement("tr");
-                const entryRange = item.entry_range
-                    ? `${item.entry_range.minimum} â€“ ${item.entry_range.maximum}`
-                    : "â€”";
-                const validationChecks = Object.entries(item.validations || {});
-                const validationCounts = validationChecks.reduce(
-                    (counts, [, check]) => {
-                        const state = check && check.status;
-                        if (state === "PASSED") counts.passed += 1;
-                        else if (state === "FAILED") counts.failed += 1;
-                        else counts.notChecked += 1;
+        body.replaceChildren();
+        if (evaluated.length > 0) {
+            evaluated.forEach(item => {
+                const row = body.insertRow();
+                const range = item.entry_range;
+                const entryRange = range
+                    ? `${range.minimum == null ? dash : String(range.minimum)} ` +
+                      `${rangeSeparator} ` +
+                      `${range.maximum == null ? dash : String(range.maximum)}`
+                    : dash;
+                const validations = (
+                    item.validations &&
+                    typeof item.validations === "object"
+                ) ? Object.values(item.validations) : [];
+                const validationCounts = validations.reduce(
+                    (counts, check) => {
+                        if (check && check.status === "PASSED") {
+                            counts.passed += 1;
+                        } else if (check && check.status === "FAILED") {
+                            counts.failed += 1;
+                        } else {
+                            counts.notChecked += 1;
+                        }
                         return counts;
                     },
                     { passed: 0, failed: 0, notChecked: 0 }
                 );
-                [
-                    item.symbol,
-                    item.planned_entry,
-                    item.ltp,
-                    entryRange
-                ].forEach(value => {
-                    const cell = document.createElement("td");
-                    cell.textContent = value == null ? "â€”" : String(value);
-                    row.appendChild(cell);
-                });
-
-                const validationCell = document.createElement("td");
-                const validationSummary = document.createElement("span");
-                validationSummary.textContent =
+                const validationSummary =
                     `${validationCounts.passed} passed, ` +
                     `${validationCounts.failed} failed, ` +
                     `${validationCounts.notChecked} not checked`;
-                validationCell.appendChild(validationSummary);
-
-                if (validationChecks.length) {
-                    const details = document.createElement("details");
-                    const summary = document.createElement("summary");
-                    summary.textContent = "Checks";
-                    details.appendChild(summary);
-
-                    const list = document.createElement("ul");
-                    validationChecks.forEach(([name, check]) => {
-                        const entry = document.createElement("li");
-                        const state = check && check.status
-                            ? check.status
-                            : "NOT_CHECKED";
-                        const reason = check && check.reason
-                            ? ` â€” ${check.reason}`
-                            : "";
-                        entry.textContent = `${name}: ${state}${reason}`;
-                        list.appendChild(entry);
-                    });
-                    details.appendChild(list);
-                    validationCell.appendChild(details);
-                }
-                row.appendChild(validationCell);
-
-                [item.status, item.reason].forEach(value => {
-                    const cell = document.createElement("td");
-                    cell.textContent = value == null ? "â€”" : String(value);
-                    row.appendChild(cell);
+                const values = [
+                    item.symbol,
+                    item.plan_entry ?? item.planned_entry,
+                    item.ltp,
+                    entryRange,
+                    validationSummary,
+                    item.status,
+                    item.reason,
+                ];
+                values.forEach(value => {
+                    const cell = row.insertCell();
+                    cell.textContent = (
+                        value == null || value === ""
+                    ) ? dash : String(value);
                 });
-                tbody.appendChild(row);
             });
-
-            table.appendChild(tbody);
-            content.appendChild(table);
         } else {
-            content.textContent = data.message || "No stocks were evaluated.";
+            const row = body.insertRow();
+            const cell = row.insertCell();
+            cell.colSpan = 7;
+            cell.className = "empty";
+            cell.textContent = data.message || "No stocks were evaluated.";
         }
 
         processing.textContent = data.success
@@ -273,13 +252,155 @@ async function evaluateWatchlistEntries() {
 
     } catch (error) {
 
-        content.textContent = error.message;
+        summary.textContent = error.message;
+        body.replaceChildren();
+        const row = body.insertRow();
+        const cell = row.insertCell();
+        cell.colSpan = 7;
+        cell.className = "empty";
+        cell.textContent = "Evaluation results are unavailable.";
         processing.textContent = "Evaluation failed.";
 
     } finally {
 
         button.disabled = false;
 
+    }
+}
+
+let watchlistCleanupCandidates = [];
+
+async function previewWatchlistCleanup() {
+    const button = document.getElementById("previewCleanupBtn");
+    const panel = document.getElementById("cleanupPreview");
+    const summary = document.getElementById("cleanupSummary");
+    const rows = document.getElementById("cleanupPreviewRows");
+    const confirmButton = document.getElementById("confirmCleanupBtn");
+    const processing = document.getElementById("cleanupProcessing");
+    const results = document.getElementById("cleanupResults");
+
+    if (button.disabled) return;
+    button.disabled = true;
+    confirmButton.style.display = "none";
+    panel.style.display = "block";
+    summary.textContent = "Building a read-only preview...";
+    results.textContent = "";
+    rows.replaceChildren();
+
+    try {
+        const response = await fetch("/api/watchlist/cleanup/preview", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"}
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.detail || "Cleanup preview failed.");
+        }
+
+        watchlistCleanupCandidates = Array.isArray(data.candidates)
+            ? data.candidates : [];
+        summary.textContent = `${watchlistCleanupCandidates.length} eligible record(s). ` +
+            "Nothing has been deleted. Review every row before confirming.";
+
+        if (!watchlistCleanupCandidates.length) {
+            const row = rows.insertRow();
+            const cell = row.insertCell();
+            cell.colSpan = 7;
+            cell.className = "empty";
+            cell.textContent = "No eligible records.";
+        } else {
+            watchlistCleanupCandidates.forEach(candidate => {
+                const row = rows.insertRow();
+                const dates = [
+                    candidate.scan_date ? `Scan: ${candidate.scan_date}` : "",
+                    candidate.decision_date ? `Decision: ${candidate.decision_date}` : "",
+                    candidate.ready_created_on ? `READY: ${candidate.ready_created_on}` : ""
+                ].filter(Boolean).join(" \u00b7 ") || "Unavailable";
+                [
+                    candidate.symbol,
+                    candidate.status,
+                    candidate.age_days == null ? "—" : `${candidate.age_days} days`,
+                    dates,
+                    candidate.ltp == null ? "Unavailable" : candidate.ltp,
+                    candidate.planned_sl == null ? "Unavailable" : candidate.planned_sl,
+                    candidate.cleanup_reason
+                ].forEach(value => {
+                    row.insertCell().textContent =
+                        value == null || value === "" ? "—" : String(value);
+                });
+            });
+            confirmButton.style.display = "inline-block";
+        }
+        processing.textContent = "Preview complete; confirmation is required.";
+    } catch (error) {
+        watchlistCleanupCandidates = [];
+        summary.textContent = error.message;
+        const row = rows.insertRow();
+        const cell = row.insertCell();
+        cell.colSpan = 7;
+        cell.className = "empty";
+        cell.textContent = "Cleanup preview is unavailable.";
+        processing.textContent = "Preview failed.";
+    } finally {
+        button.disabled = false;
+    }
+}
+
+async function confirmWatchlistCleanup() {
+    const button = document.getElementById("confirmCleanupBtn");
+    const processing = document.getElementById("cleanupProcessing");
+    const results = document.getElementById("cleanupResults");
+
+    if (button.disabled || !watchlistCleanupCandidates.length) return;
+    if (!window.confirm(
+        `Delete ${watchlistCleanupCandidates.length} Watchlist record(s)? ` +
+        "Eligible READY trades will be conditionally invalidated first. " +
+        "Trade and order history will not be deleted."
+    )) return;
+
+    button.disabled = true;
+    processing.textContent = "Rechecking candidates and applying cleanup...";
+    results.textContent = "";
+
+    try {
+        const response = await fetch("/api/watchlist/cleanup/confirm", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({candidates: watchlistCleanupCandidates})
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.detail || "Cleanup confirmation failed.");
+        }
+
+        const detailText = (data.results || []).map(result =>
+            `${result.symbol || "Unknown"}: ${result.status} ` +
+            `(${result.reason || "No additional detail"})`
+        ).join(" \u00b7 ");
+        results.textContent =
+            `${data.deleted || 0} deleted \u00b7 ${data.skipped || 0} skipped \u00b7 ` +
+            `${data.errors || 0} errors` +
+            (detailText ? ` \u2014 ${detailText}` : "");
+        (data.results || []).forEach(result => {
+            if (result.status === "DELETED") {
+                document.querySelectorAll(".watchlist-row").forEach(row => {
+                    if (row.cells[0] &&
+                        row.cells[0].textContent.trim() === result.symbol) {
+                        row.remove();
+                    }
+                });
+            }
+        });
+        watchlistCleanupCandidates = [];
+        button.style.display = "none";
+        processing.textContent = data.success
+            ? "Cleanup completed."
+            : "Cleanup completed with errors.";
+    } catch (error) {
+        results.textContent = error.message;
+        processing.textContent = "Cleanup confirmation failed.";
+    } finally {
+        button.disabled = false;
     }
 }
 </script>

@@ -1,0 +1,35 @@
+{
+  "created_utc": "2026-12-25T04:52:39.518679+00:00",
+  "source": "C:\\Project\\TradeMadeEasy_Web\\dbdata\\tradefriend_stocmaster.db",
+  "backup": "C:\\Project\\TradeMadeEasy_Web\\reset_backups\\nifty500_import_prechange_20261225\\tradefriend_stocmaster.db",
+  "sha256": "ff64ad07d402fbc690dda8bc1745e235731ffa0f381736dd9383456bb7b43a99",
+  "integrity_check": "ok",
+  "pre_import_rows": 1640,
+  "membership_flags": {
+    "0": 1223,
+    "1": 417
+  },
+  "scope": "Point-in-time Stock Master safety copy after the NSLNISP membership correction and before instrument-row insertions and STLTECH identity/token correction; the original reset backup was untouched.",
+  "instrument_sources": [
+    {
+      "name": "Angel One OpenAPIScripMaster",
+      "url": "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
+      "last_modified_http": "Fri, 25 Dec 2026 02:30:06 GMT",
+      "sha256": "00958553a4abb37f1748cd39e8415936db3026d15528bfe40530497cdd0d9fd4",
+      "purpose": "NSE symbol, Angel One token, trading name"
+    },
+    {
+      "name": "NSE securities available for trading (EQUITY_L.csv)",
+      "url": "https://www.nseindia.com/market-data/securities-available-for-trading",
+      "last_modified_http": "Wed, 23 Dec 2026 21:35:03 GMT",
+      "sha256": "c072fceaa325bbd3e7d1bd726b3dcf7411a148dc49e2e340b56eaf6e4bfb9cce",
+      "purpose": "Cross-check symbol, series, and ISIN for 497 EQ/BE constituents"
+    }
+  ],
+  "source_validation": {
+    "constituents": 500,
+    "angel_exact_symbol_series_matches": 500,
+    "nse_equity_symbol_series_isin_matches": 497,
+    "reit_constituents_validated_against_constituent_csv_and_current_angel_master": 3
+  }
+}

@@ -251,6 +251,42 @@ def test_trade_repository_atr_persistence():
             assert repo.update_ready_trade(trade_id, {"atr": None}) is False
             assert repo.fetch_by_id(trade_id)["atr"] == 3.25
 
+            plan_trade = {
+                "swing_plan_id": 501,
+                "symbol": "PLAN-EQ",
+                "side": "BUY",
+                "entry": 100,
+                "sl": 95,
+                "target": 110,
+                "qty": 4,
+                "initial_qty": 4,
+                "remaining_qty": 4,
+                "position_value": 400,
+                "risk_amount": 20,
+                "planned_entry": 100,
+                "confidence": 8,
+                "status": "READY",
+            }
+            created = repo.create_ready_trade_for_plan(plan_trade)
+            assert created["created"] is True
+            assert created["status"] == "READY"
+            assert len(repo.fetch_by_swing_plan_id(501)) == 1
+
+            repeated = repo.create_ready_trade_for_plan(plan_trade)
+            assert repeated["created"] is False
+            assert repeated["trade_id"] == created["trade_id"]
+
+            conflicting_trade = dict(plan_trade)
+            conflicting_trade.update({
+                "swing_plan_id": 502,
+                "symbol": "PLAN-EQ",
+            })
+            assert (
+                repo.create_ready_trade_for_plan(conflicting_trade) is None
+            )
+            assert len(repo.fetch_by_swing_plan_id(501)) == 1
+            assert repo.fetch_by_swing_plan_id(502) == []
+
         finally:
             repo.close()
 
@@ -1231,6 +1267,215 @@ def test_nse_candle_normalization():
     print("Invalid OHLC rejection: OK")
 
 
+def test_nse_historical_connection_retries():
+    import socket
+    import json
+    from providers.nse_historical_provider import NSEHistoricalProvider
+
+    def make_record(trading_date):
+        return {
+            "series": "EQ",
+            "date": trading_date,
+            "open": 100,
+            "high": 102,
+            "low": 99,
+            "close": 101,
+            "volume": 1000,
+        }
+
+    class TransientThenSuccessClient:
+        def __init__(self):
+            self.calls = []
+
+        async def call_tool(self, server_name, tool_name, arguments):
+            self.calls.append(arguments["endDate"])
+            if len(self.calls) == 1:
+                raise socket.gaierror(
+                    11001,
+                    "getaddrinfo failed",
+                )
+            return {
+                "isError": False,
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps({
+                        "data": [make_record("2026-12-18")],
+                        "next_end_date": "2026-12-16",
+                    }),
+                }],
+                "structuredContent": None,
+            }
+
+    transient_client = TransientThenSuccessClient()
+    provider = NSEHistoricalProvider(
+        client=transient_client,
+        request_delay_seconds=0,
+    )
+    provider.MAX_RETRIES = 3
+    provider.RETRY_BACKOFF_SECONDS = 0
+    provider.MAX_RETRY_DELAY_SECONDS = 0
+
+    candles = provider.get_daily_candles(
+        "RELIANCE",
+        "2026-12-18",
+        "2026-12-18",
+    )
+    assert len(candles) == 1
+    assert transient_client.calls == [
+        "2026-12-18",
+        "2026-12-18",
+    ]
+
+    class ExhaustedClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def call_tool(self, server_name, tool_name, arguments):
+            self.calls += 1
+            raise socket.gaierror(
+                11001,
+                "getaddrinfo failed",
+            )
+
+    exhausted_client = ExhaustedClient()
+    exhausted_provider = NSEHistoricalProvider(
+        client=exhausted_client,
+        request_delay_seconds=0,
+    )
+    exhausted_provider.RETRY_BACKOFF_SECONDS = 0
+    exhausted_provider.MAX_RETRY_DELAY_SECONDS = 0
+
+    try:
+        exhausted_provider.get_daily_candles(
+            "RELIANCE",
+            "2026-12-01",
+            "2026-12-18",
+        )
+        raise AssertionError("Retry exhaustion was not reported.")
+    except RuntimeError as exc:
+        assert "after 4 attempts" in str(exc)
+
+    assert exhausted_client.calls == 4
+
+    class PermanentErrorClient:
+        async def call_tool(self, server_name, tool_name, arguments):
+            return {
+                "isError": True,
+                "content": [{
+                    "type": "text",
+                    "text": "Invalid symbol: UNKNOWN",
+                }],
+                "structuredContent": None,
+            }
+
+    permanent_provider = NSEHistoricalProvider(
+        client=PermanentErrorClient(),
+        request_delay_seconds=0,
+    )
+    try:
+        permanent_provider.get_daily_candles(
+            "UNKNOWN",
+            "2026-12-01",
+            "2026-12-18",
+        )
+        raise AssertionError("Permanent invalid-symbol response was accepted.")
+    except RuntimeError as exc:
+        assert "Permanent NSE historical request error" in str(exc)
+
+    class DuplicateRetryClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def call_tool(self, server_name, tool_name, arguments):
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("temporary timeout")
+            return {
+                "isError": False,
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps({
+                        "data": [make_record("2026-12-18")],
+                        "next_end_date": "2026-12-16",
+                    }),
+                }],
+                "structuredContent": None,
+            }
+
+    duplicate_client = DuplicateRetryClient()
+    duplicate_provider = NSEHistoricalProvider(
+        client=duplicate_client,
+        request_delay_seconds=0,
+    )
+    duplicate_provider.RETRY_BACKOFF_SECONDS = 0
+    duplicate_provider.MAX_RETRY_DELAY_SECONDS = 0
+
+    duplicate_candles = duplicate_provider.get_daily_candles(
+        "RELIANCE",
+        "2026-12-18",
+        "2026-12-18",
+    )
+    assert len(duplicate_candles) == 1
+    assert duplicate_client.calls == 2
+
+    print("Transient DNS retry: OK")
+    print("Retry exhaustion: OK")
+    print("Permanent invalid-symbol response: OK")
+    print("Duplicate candle protection after retry: OK")
+
+
+def test_nse_incomplete_history_not_accepted():
+    import json
+    from providers.nse_historical_provider import NSEHistoricalProvider
+
+    class PartialThenFailureClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def call_tool(self, server_name, tool_name, arguments):
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "isError": False,
+                    "content": [{
+                        "type": "text",
+                        "text": json.dumps({
+                            "data": [{
+                                "series": "EQ",
+                                "date": "2026-12-18",
+                                "open": 100,
+                                "high": 102,
+                                "low": 99,
+                                "close": 101,
+                                "volume": 1000,
+                            }],
+                            "next_end_date": "2026-12-16",
+                        }),
+                    }],
+                    "structuredContent": None,
+                }
+            raise TimeoutError("temporary timeout")
+
+    client = PartialThenFailureClient()
+    provider = NSEHistoricalProvider(
+        client=client,
+        request_delay_seconds=0,
+    )
+    provider.RETRY_BACKOFF_SECONDS = 0
+    provider.MAX_RETRY_DELAY_SECONDS = 0
+
+    try:
+        provider.get_daily_candles(
+            "RELIANCE",
+            "2026-12-01",
+            "2026-12-18",
+        )
+        raise AssertionError("Incomplete history was accepted.")
+    except RuntimeError as exc:
+        assert "after 4 attempts" in str(exc)
+
+    print("Incomplete history rejection: OK")
+
 
 def test_nse_live_history():
     import os
@@ -2102,6 +2347,14 @@ def main():
     check("NSE historical pagination",test_nse_historical_pagination)
 
     check("NSE candle normalization",test_nse_candle_normalization)
+    check(
+        "NSE historical connection retries",
+        test_nse_historical_connection_retries,
+    )
+    check(
+        "NSE incomplete history rejection",
+        test_nse_incomplete_history_not_accepted,
+    )
     check("Market data provider", test_market_data_provider)
     check("NSE quote symbol validation", test_nse_quote_symbol_validation)
     check("Trade repository methods", test_trade_repository)
@@ -2112,7 +2365,35 @@ def main():
     check("Instrument database inspection", inspect_instrument_database)
     check("Angel One symbol resolver", test_symbol_resolver)
     check("Swing plan repository", test_swing_plan_repository)
+    check(
+        "Watchlist archive status preservation",
+        test_watchlist_archive_status_preservation,
+    )
+    check(
+        "READY-only trade invalidation persistence",
+        test_trade_repository_ready_only_invalidation,
+    )
+    check(
+        "DecisionEngine uses persisted confidence without rescoring",
+        test_decision_engine_does_not_repeat_confidence_gate,
+    )
+    check(
+        "Guarded Watchlist cleanup preview and confirmation",
+        test_watchlist_cleanup_preview_and_confirmation,
+    )
     check("Daily scanner integration", test_daily_scanner_batch)
+    check(
+        "Daily scanner continues after stock failure",
+        test_daily_scanner_continues_after_stock_failure,
+    )
+    check(
+        "Nifty 500 database membership",
+        test_nifty500_membership_import,
+    )
+    check(
+        "Nifty 500 database instrument integrity",
+        test_nifty500_instrument_import,
+    )
     check(
         "Daily scanner Watchlist status exclusions",
         test_daily_scanner_watchlist_status_exclusions,
@@ -2122,12 +2403,20 @@ def main():
         test_manual_stage_one_scan_decision_orchestration,
     )
     check(
+        "DecisionRunner persisted-plan scope and idempotency",
+        test_decision_runner_scope_and_idempotency,
+    )
+    check(
         "Manual Stage 1 decision-only retry",
         test_manual_stage_one_decision_retry,
     )
     check(
         "Manual Stage 1 scan failure gate and duplicate clicks",
         test_manual_stage_one_failure_and_duplicate_clicks,
+    )
+    check(
+        "Manual Stage 1 valid PARTIAL decision retry",
+        test_manual_stage_one_valid_partial_retry_and_crash_gate,
     )
     check(
         "Manual Stage 1 legacy scan status compatibility",
@@ -2146,7 +2435,35 @@ def main():
         test_dashboard_uses_repository_counts,
     )
     check("Entry executor", test_entry_executor)
+    check(
+        "Entry executor atomic claim concurrency",
+        test_entry_executor_atomic_claim_concurrency,
+    )
+    check(
+        "Trade repository conditional entry restore",
+        test_trade_repository_atomic_entry_restore,
+    )
     check("Watchlist entry evaluation", test_watchlist_entry_evaluation)
+    check(
+        "READY trade retracement boundaries",
+        test_ready_trade_monitor_price_boundaries,
+    )
+    check(
+        "READY quote and plan safety",
+        test_ready_trade_monitor_invalid_quote_and_plan,
+    )
+    check(
+        "READY entry reconciliation recovery",
+        test_ready_trade_monitor_order_recovery,
+    )
+    check(
+        "READY duplicate-cycle and active-trade protection",
+        test_ready_trade_monitor_repeated_cycle_and_active_exclusion,
+    )
+    check(
+        "Monitor-only lifecycle and workflow isolation",
+        test_monitor_cycle_lifecycle_and_isolation,
+    )
     check(
         "Watchlist PAPER entry recovery",
         test_watchlist_paper_entry_recovery
@@ -2510,6 +2827,134 @@ def test_swing_plan_repository():
             assert rows[0]["id"] == planned_id
             assert rows[0]["confidence"] == 9
 
+            repo.connection.execute(
+                """
+                INSERT INTO tradefriend_watchlist (symbol, status)
+                VALUES ('TRANSITION-EQ', 'WATCH')
+                """
+            )
+            transition_id = repo.save_plan({
+                "symbol": "TRANSITION-EQ",
+                "direction": "BUY",
+                "entry": 100,
+                "sl": 95,
+                "target1": 110,
+            })
+            assert repo.mark_decision_and_watchlist(
+                transition_id,
+                "TRANSITION-EQ",
+                "APPROVED",
+                "Qualified and READY trade created.",
+            )
+            first_decision_at = repo.connection.execute(
+                """
+                SELECT decision_at FROM tradefriend_watchlist
+                WHERE symbol = 'TRANSITION-EQ'
+                """
+            ).fetchone()["decision_at"]
+            assert repo.mark_decision_and_watchlist(
+                transition_id,
+                "TRANSITION-EQ",
+                "APPROVED",
+                "Qualified and READY trade created.",
+            )
+            transition = repo.connection.execute(
+                """
+                SELECT p.status AS plan_status,
+                       w.status AS watchlist_status,
+                       w.decision_reason,
+                       w.decision_at
+                FROM swing_trade_plans p
+                JOIN tradefriend_watchlist w ON w.symbol = p.symbol
+                WHERE p.id = ?
+                """,
+                (transition_id,),
+            ).fetchone()
+            assert transition["plan_status"] == "APPROVED"
+            assert transition["watchlist_status"] == "APPROVED"
+            assert transition["decision_reason"] == (
+                "Qualified and READY trade created."
+            )
+            assert transition["decision_at"]
+            assert transition["decision_at"] == first_decision_at
+            assert repo.fetch_by_ids([transition_id])[0][
+                "watchlist_status"
+            ] == "APPROVED"
+            assert repo.fetch_latest_entry_plan_by_symbol(
+                "TRANSITION-EQ"
+            )["entry"] == 100
+
+            for symbol, decision in (
+                ("HELD-EQ", "HOLD"),
+                ("REJECTED-EQ", "REJECTED"),
+            ):
+                repo.connection.execute(
+                    """
+                    INSERT INTO tradefriend_watchlist (symbol, status)
+                    VALUES (?, 'WATCH')
+                    """,
+                    (symbol,),
+                )
+                plan_id = repo.save_plan({
+                    "symbol": symbol,
+                    "direction": "BUY",
+                    "entry": 100,
+                    "sl": 95,
+                    "target1": 110,
+                })
+                assert repo.mark_decision_and_watchlist(
+                    plan_id,
+                    symbol,
+                    decision,
+                    f"{decision} test reason",
+                )
+                status_row = repo.connection.execute(
+                    """
+                    SELECT status, decision_reason, decision_at
+                    FROM tradefriend_watchlist WHERE symbol = ?
+                    """,
+                    (symbol,),
+                ).fetchone()
+                assert status_row["status"] == "WATCH"
+                assert status_row["decision_reason"] == (
+                    f"{decision} test reason"
+                )
+                assert status_row["decision_at"]
+
+            repo.connection.execute(
+                """
+                INSERT INTO tradefriend_watchlist (symbol, status)
+                VALUES ('ARCHIVED-EQ', 'ARCHIVED')
+                """
+            )
+            archived_plan_id = repo.save_plan({
+                "symbol": "ARCHIVED-EQ",
+                "direction": "BUY",
+                "entry": 100,
+                "sl": 95,
+                "target1": 110,
+            })
+            try:
+                repo.mark_decision_and_watchlist(
+                    archived_plan_id,
+                    "ARCHIVED-EQ",
+                    "APPROVED",
+                )
+                raise AssertionError(
+                    "Archived Watchlist record was transitioned."
+                )
+            except RuntimeError:
+                pass
+            archived_plan = repo.fetch_by_id(archived_plan_id)
+            archived_watchlist = repo.connection.execute(
+                """
+                SELECT status FROM tradefriend_watchlist
+                WHERE symbol = 'ARCHIVED-EQ'
+                """
+            ).fetchone()
+            assert archived_plan["status"] == "PLANNED"
+            assert archived_watchlist["status"] == "ARCHIVED"
+
             print("Swing plan BUY validation: OK")
             print("Swing plan SELL validation: OK")
             print("Invalid price rejection: OK")
@@ -2517,9 +2962,71 @@ def test_swing_plan_repository():
             print("TRIGGERED plan protection: OK")
             print("PLANNED/HOLD decision updates: OK")
             print("Active plan fetching: OK")
+            print("Atomic decision and Watchlist transition: OK")
 
         finally:
             repo.close()
+
+
+def test_watchlist_archive_status_preservation():
+    from repositories.watchlist_repository import WatchlistRepository
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "watchlist_status.db"
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute("""
+                CREATE TABLE tradefriend_watchlist (
+                    symbol TEXT PRIMARY KEY,
+                    strategy TEXT,
+                    bias TEXT,
+                    score INTEGER DEFAULT 0,
+                    scanned_on TEXT,
+                    status TEXT DEFAULT 'WATCH'
+                )
+            """)
+            connection.executemany(
+                """
+                INSERT INTO tradefriend_watchlist (symbol, status)
+                VALUES (?, ?)
+                """,
+                [
+                    ("ARCHIVED-EQ", "ARCHIVED"),
+                    ("TRIGGERED-EQ", "TRIGGERED"),
+                    ("APPROVED-EQ", "APPROVED"),
+                ],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        repository = WatchlistRepository(db_path)
+        try:
+            assert repository.upsert(
+                "ARCHIVED-EQ", "Strategy", "BUY", 8
+            )
+            assert repository.upsert(
+                "TRIGGERED-EQ", "Strategy", "BUY", 8
+            )
+            statuses = {
+                item["symbol"]: item["status"]
+                for item in repository.fetch_all()
+            }
+            assert statuses == {
+                "ARCHIVED-EQ": "ARCHIVED",
+                "TRIGGERED-EQ": "APPROVED",
+                "APPROVED-EQ": "APPROVED",
+            }
+            assert repository.upsert(
+                "APPROVED-EQ", "Strategy", "BUY", 9
+            )
+            assert repository.fetch_by_symbol(
+                "APPROVED-EQ"
+            )["status"] == "APPROVED"
+            assert repository.mark_triggered("ARCHIVED-EQ") is False
+        finally:
+            repository.close()
+
 
 def test_daily_scanner_batch():
     from core.indicator_calculator import IndicatorCalculator
@@ -2624,7 +3131,7 @@ def test_daily_scanner_batch():
 
     # Complete scanner workflow with mocked repositories/provider.
     class FakeStockRepository:
-        def get_active_symbols(self):
+        def get_active_nifty500_symbols(self):
             return [{"symbol": "TEST-EQ"}]
 
     class FakeWatchlistRepository:
@@ -2688,6 +3195,185 @@ def test_daily_scanner_batch():
     print("Scanner swing-plan persistence with ATR: OK")
 
 
+def test_daily_scanner_continues_after_stock_failure():
+    from core.daily_scanner import DailyScanner
+    from core.market_data_processor import MarketDataProcessor
+
+    raw_candles = []
+    for index in range(220):
+        close = 150 + (index * 0.15)
+        raw_candles.append([
+            (datetime(2026, 1, 1) + timedelta(days=index)).isoformat(),
+            close - 0.3,
+            close + 1,
+            close - 1,
+            close,
+            1000 + index,
+        ])
+
+    class FakeStockRepository:
+        def get_active_nifty500_symbols(self):
+            return [{"symbol": "BAD-EQ"}, {"symbol": "GOOD-EQ"}]
+
+    class FakeWatchlistRepository:
+        def __init__(self):
+            self.saved = []
+
+        def fetch_all(self):
+            return []
+
+        def upsert(self, **kwargs):
+            self.saved.append(kwargs)
+            return True
+
+    class FakeTradeRepository:
+        def fetch_active_trades(self):
+            return []
+
+    class FakePlanRepository:
+        def save_plan(self, plan):
+            return 601
+
+    class FakeResolver:
+        def resolve(self, symbol):
+            return {
+                "symbol": symbol,
+                "symbol_token": "12345",
+                "exchange": "NSE",
+            }
+
+    class FakeProvider:
+        def get_daily_candles(self, symbol, from_date, to_date):
+            if str(symbol).startswith("BAD"):
+                raise RuntimeError(
+                    "NSE MCP connection failed for BAD "
+                    "(gaierror: getaddrinfo failed)"
+                )
+            return raw_candles
+
+    scanner = DailyScanner(
+        stock_repo=FakeStockRepository(),
+        watchlist_repo=FakeWatchlistRepository(),
+        market_data_provider=FakeProvider(),
+        symbol_resolver=FakeResolver(),
+        plan_repo=FakePlanRepository(),
+        trade_repo=FakeTradeRepository(),
+    )
+
+    try:
+        summary = scanner.run()
+    finally:
+        scanner.close()
+
+    assert summary["status"] == "PARTIAL"
+    assert summary["failed"] == 1
+    assert summary["failed_symbols"][0]["symbol"] == "BAD-EQ"
+    assert summary["total_symbols"] == 2
+    assert summary["scanned"] == 1
+
+    print("Scanner continues after stock failure: OK")
+
+
+def test_nifty500_membership_import():
+    from repositories.stock_repository import StockRepository
+
+    repo = StockRepository()
+    try:
+        first = repo.get_active_nifty500_symbols()
+        second = repo.get_active_nifty500_symbols()
+        symbols = [row["symbol"] for row in first]
+
+        assert len(first) == 500
+        assert len(set(symbols)) == 500
+        assert second == first
+        assert {row["symbol"] for row in second} == set(symbols)
+
+        counts = repo.connection.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN is_nifty500 = 1 THEN 1 ELSE 0 END) AS members,
+                SUM(CASE WHEN is_nifty500 = 0 THEN 1 ELSE 0 END) AS nonmembers
+            FROM tradefriend_stocmaster
+            """
+        ).fetchone()
+        assert counts["total"] == 1723
+        assert counts["members"] == 500
+        assert counts["nonmembers"] == 1223
+
+        nsl = repo.get_active_symbol("NSLNISP-EQ")
+        assert nsl["symbol"] == "NSLNISP-EQ"
+        assert nsl["symbol_name"] == "NSL"
+        assert nsl["token"] == "14180"
+
+        stl = repo.get_active_symbol("STLTECH-BE")
+        assert stl["symbol"] == "STLTECH-BE"
+        assert stl["token"] == "9313"
+        assert stl["trading_symbol"] == "STLTECH_BE"
+
+        outside = repo.connection.execute(
+            """
+            SELECT symbol, token, is_active, is_nifty500
+            FROM tradefriend_stocmaster
+            WHERE symbol = '20MICRONS-EQ'
+            """
+        ).fetchone()
+        assert tuple(outside) == ("20MICRONS-EQ", "16921", 1, 0)
+    finally:
+        repo.close()
+
+
+def test_nifty500_instrument_import():
+    import re
+    from unittest.mock import patch
+    from repositories.stock_repository import StockRepository
+
+    repo = StockRepository()
+    try:
+        # The scanner universe query must work without opening any CSV/JSON input.
+        with patch(
+            "builtins.open",
+            side_effect=AssertionError("Stock reference file access is forbidden"),
+        ):
+            members = repo.get_active_nifty500_symbols()
+
+        assert len(members) == 500
+        assert len({row["symbol"] for row in members}) == 500
+        assert len({str(row["token"]) for row in members}) == 500
+        assert all(re.fullmatch(r"[0-9]+", str(row["token"])) for row in members)
+
+        rows = repo.connection.execute(
+            """
+            SELECT symbol, symbol_name, token, symbolnameltp,
+                   is_active, is_nifty500
+            FROM tradefriend_stocmaster
+            WHERE is_nifty500 = 1
+            ORDER BY symbol
+            """
+        ).fetchall()
+        assert len(rows) == 500
+        assert all(row["is_active"] == 1 for row in rows)
+        assert all(row["symbol"].endswith(("-EQ", "-BE", "-RR")) for row in rows)
+        assert all(
+            row["symbolnameltp"]
+            and row["token"] is not None
+            and str(row["token"]).isdigit()
+            for row in rows
+        )
+
+        nsl = next(row for row in rows if row["symbol_name"] == "NSL")
+        assert tuple(nsl) == (
+            "NSLNISP-EQ", "NSL", "14180", "NSL_EQ", 1, 1
+        )
+
+        stl = next(row for row in rows if row["symbol_name"] == "STLTECH")
+        assert tuple(stl) == (
+            "STLTECH-BE", "STLTECH", "9313", "STLTECH_BE", 1, 1
+        )
+    finally:
+        repo.close()
+
+
 def test_daily_scanner_watchlist_status_exclusions():
     from core.daily_scanner import DailyScanner
 
@@ -2697,14 +3383,14 @@ def test_daily_scanner_watchlist_status_exclusions():
     ]
 
     class FakeStockRepository:
-        def get_active_symbols(self):
+        def get_active_nifty500_symbols(self):
             return list(stock_rows)
 
     class FakeWatchlistRepository:
         def fetch_all(self):
             return [
                 {"symbol": "S000-EQ", "status": "WATCH"},
-                {"symbol": "S001-EQ", "status": "TRIGGERED"},
+                {"symbol": "S001-EQ", "status": "APPROVED"},
                 {"symbol": "S002-EQ", "status": "ARCHIVED"},
             ]
 
@@ -2722,22 +3408,23 @@ def test_daily_scanner_watchlist_status_exclusions():
         plan_repo=FakePlanRepository(),
     )
 
-    first_hundred = scanner._read_scan_universe()
+    selected_nifty500 = scanner._read_scan_universe()
     watchlist_symbols, active_trade_symbols = scanner._read_exclusions()
     eligible, _, _ = scanner._filter_stocks(
-        first_hundred,
+        selected_nifty500,
         watchlist_symbols,
         active_trade_symbols,
     )
     eligible_symbols = {item["symbol"] for item in eligible}
 
-    assert len(first_hundred) == 100
-    assert first_hundred == stock_rows[:100]
+    assert len(selected_nifty500) == 105
+    assert selected_nifty500 == stock_rows
     assert "S000-EQ" not in eligible_symbols
     assert "S001-EQ" not in eligible_symbols
     assert "S003-EQ" not in eligible_symbols
     assert "S002-EQ" in eligible_symbols
-    assert "S100-EQ" not in eligible_symbols
+    assert "S100-EQ" in eligible_symbols
+    assert "S104-EQ" in eligible_symbols
 
 
 def _stage_one_test_repo(db_path):
@@ -2747,6 +3434,229 @@ def _stage_one_test_repo(db_path):
     return WorkflowRunRepository(db_path=db_path)
 
 
+def test_decision_runner_scope_and_idempotency():
+    from copy import deepcopy
+    from unittest.mock import patch
+
+    from core.decision_runner import DecisionRunner
+    from core.trade_status import PlanStatus
+
+    plans = {
+        1: {
+            "id": 1,
+            "symbol": "APPROVE-EQ",
+            "status": "PLANNED",
+            "watchlist_status": "WATCH",
+            "direction": "BUY",
+            "confidence": 8,
+            "entry": 100,
+            "sl": 95,
+            "target1": 110,
+        },
+        2: {
+            "id": 2,
+            "symbol": "REJECT-EQ",
+            "status": "PLANNED",
+            "watchlist_status": "WATCH",
+            "direction": "BUY",
+            "confidence": 8,
+            "entry": 100,
+            "sl": 95,
+            "target1": 110,
+        },
+        3: {
+            "id": 3,
+            "symbol": "HOLD-EQ",
+            "status": "PLANNED",
+            "watchlist_status": "WATCH",
+            "direction": "BUY",
+            "confidence": 8,
+            "entry": 100,
+            "sl": 95,
+            "target1": 110,
+        },
+        4: {
+            "id": 4,
+            "symbol": "ARCHIVED-EQ",
+            "status": "PLANNED",
+            "watchlist_status": "ARCHIVED",
+            "direction": "BUY",
+            "confidence": 8,
+            "entry": 100,
+            "sl": 95,
+            "target1": 110,
+        },
+    }
+
+    class FakeSwingPlanRepository:
+        def __init__(self):
+            self.expiry_scopes = []
+
+        def fetch_by_ids(self, plan_ids):
+            return [
+                deepcopy(plans[plan_id])
+                for plan_id in plan_ids
+                if plan_id in plans
+            ]
+
+        def expire_old_plans(self, today, plan_ids=None):
+            self.expiry_scopes.append(
+                None if plan_ids is None else list(plan_ids)
+            )
+
+        def mark_decision_and_watchlist(
+            self,
+            plan_id,
+            symbol,
+            status,
+            reason=None,
+        ):
+            status = str(getattr(status, "value", status)).upper()
+            plan = plans[plan_id]
+            if plan["symbol"] != symbol:
+                return False
+            plan["status"] = status
+            plan["watchlist_status"] = (
+                "APPROVED" if status == "APPROVED" else "WATCH"
+            )
+            plan["watchlist_decision_reason"] = reason
+            return True
+
+        def close(self):
+            pass
+
+    class FakeTradeRepository:
+        def __init__(self):
+            self.trades = []
+
+        def has_open_trade(self, symbol, include_ready=True):
+            statuses = {"READY", "ENTRY_IN_PROGRESS", "OPEN", "PARTIAL"}
+            if not include_ready:
+                statuses.remove("READY")
+            return any(
+                row["symbol"] == symbol and row["status"] in statuses
+                for row in self.trades
+            )
+
+        def fetch_by_swing_plan_id(self, plan_id):
+            return deepcopy([
+                row for row in self.trades
+                if row["swing_plan_id"] == plan_id
+            ])
+
+        def fetch_ready_by_symbol(self, symbol):
+            return next((
+                deepcopy(row) for row in self.trades
+                if row["symbol"] == symbol and row["status"] == "READY"
+            ), None)
+
+        def create_ready_trade_for_plan(self, trade):
+            if self.has_open_trade(trade["symbol"], include_ready=True):
+                return None
+            saved = dict(trade, id=len(self.trades) + 101)
+            self.trades.append(saved)
+            return {
+                "trade_id": saved["id"],
+                "created": True,
+                "status": "READY",
+            }
+
+        def close(self):
+            pass
+
+    class FakeReport:
+        def add(self, **kwargs):
+            pass
+
+    decision_calls = []
+
+    class FakeEngine:
+        def evaluate(self, plan):
+            decision_calls.append(plan["id"])
+            if plan["id"] == 1:
+                return {
+                    "decision": PlanStatus.APPROVED,
+                    "reason": "OK",
+                    "trade": {
+                        "entry": 100,
+                        "sl": 95,
+                        "target": 110,
+                        "qty": 4,
+                        "initial_qty": 4,
+                        "remaining_qty": 4,
+                        "position_value": 400,
+                        "risk_amount": 20,
+                    },
+                }
+            if plan["id"] == 2:
+                return {
+                    "decision": PlanStatus.REJECTED,
+                    "reason": "Rejected by existing rules",
+                }
+            return {
+                "decision": PlanStatus.HOLD,
+                "reason": "Held by existing rules",
+            }
+
+    swing_repo = FakeSwingPlanRepository()
+    trade_repo = FakeTradeRepository()
+
+    def make_runner():
+        runner = DecisionRunner.__new__(DecisionRunner)
+        runner.swing_plan_repo = swing_repo
+        runner.trade_repo = trade_repo
+        runner.settings_repo = object()
+        runner.engine = FakeEngine()
+        runner.report = FakeReport()
+        runner._closed = False
+        runner._generate_reports = lambda _today: None
+        runner.close = lambda: None
+        return runner
+
+    with patch("core.decision_runner.REQUEST_DELAY_SEC", 0):
+        first = make_runner().run(plan_ids=[1, 2, 3, 4])
+        assert first["status"] == "COMPLETED"
+        assert first["approved"] == 1
+        assert first["rejected"] == 1
+        assert first["held"] == 1
+        assert first["skipped"] == 1
+        assert first["ready_trades_created"] == 1
+        assert len(first["results"]) == 4
+        assert plans[1]["status"] == "APPROVED"
+        assert plans[1]["watchlist_status"] == "APPROVED"
+        assert plans[1]["watchlist_decision_reason"] == "READY trade created"
+        assert plans[2]["status"] == "REJECTED"
+        assert plans[2]["watchlist_status"] == "WATCH"
+        assert plans[2]["watchlist_decision_reason"] == (
+            "Rejected by existing rules"
+        )
+        assert plans[3]["status"] == "HOLD"
+        assert plans[3]["watchlist_status"] == "WATCH"
+        assert plans[4]["status"] == "PLANNED"
+        assert swing_repo.expiry_scopes == [[1, 2, 3]]
+
+        repeated = make_runner().run(plan_ids=[1, 2, 3, 4])
+        assert repeated["status"] == "COMPLETED"
+        assert repeated["ready_trades_created"] == 0
+        assert len(trade_repo.trades) == 1
+        assert decision_calls == [1, 2, 3, 3]
+
+    missing_repo = FakeSwingPlanRepository()
+    missing_runner = make_runner()
+    missing_runner.swing_plan_repo = missing_repo
+    before_calls = list(decision_calls)
+    with patch("core.decision_runner.REQUEST_DELAY_SEC", 0):
+        try:
+            missing_runner.run(plan_ids=[1, 999])
+            raise AssertionError(
+                "DecisionRunner accepted a missing persisted plan."
+            )
+        except RuntimeError as exc:
+            assert "could not be retrieved" in str(exc).lower()
+    assert decision_calls == before_calls
+    assert missing_repo.expiry_scopes == []
+
+
 def test_manual_stage_one_scan_decision_orchestration():
     from unittest.mock import patch
     from web.scan_control import WebScanController
@@ -2754,7 +3664,7 @@ def test_manual_stage_one_scan_decision_orchestration():
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "algo.db"
         repo = _stage_one_test_repo(db_path)
-        calls = {"scan": 0, "decision": 0}
+        calls = {"scan": 0, "decision": 0, "plan_ids": []}
 
         class ImmediateThread:
             def __init__(self, target, args, **kwargs):
@@ -2776,12 +3686,17 @@ def test_manual_stage_one_scan_decision_orchestration():
                     "eligible_symbols": 1,
                     "scanned": 1,
                     "failed": 0,
-                    "results": [{"symbol": "TEST-EQ", "entry": 100}],
+                    "results": [{
+                        "symbol": "TEST-EQ",
+                        "entry": 100,
+                        "swing_plan_id": 501,
+                    }],
                 }
 
         class FakeDecisionRunner:
-            def run(self):
+            def run(self, plan_ids=None):
                 calls["decision"] += 1
+                calls["plan_ids"].append(plan_ids)
                 return {
                     "status": "COMPLETED",
                     "processed": 1,
@@ -2789,6 +3704,7 @@ def test_manual_stage_one_scan_decision_orchestration():
                     "held": 0,
                     "rejected": 0,
                     "failed": 0,
+                    "ready_trades_created": 1,
                 }
 
         controller = WebScanController(
@@ -2811,12 +3727,20 @@ def test_manual_stage_one_scan_decision_orchestration():
         assert first["scan_completed_at"]
         assert first["decision_started_at"]
         assert first["decision_completed_at"]
-        assert first["results"] == [{"symbol": "TEST-EQ", "entry": 100}]
+        assert first["results"] == [{
+            "symbol": "TEST-EQ",
+            "entry": 100,
+            "swing_plan_id": 501,
+        }]
         assert first["decision_summary"]["approved"] == 1
 
         assert second["status"] == "COMPLETED"
         assert second["run_id"] != first_run_id
-        assert calls == {"scan": 2, "decision": 2}
+        assert calls == {
+            "scan": 2,
+            "decision": 2,
+            "plan_ids": [[501], [501]],
+        }
 
         connection = sqlite3.connect(db_path)
         try:
@@ -2847,17 +3771,23 @@ def test_manual_stage_one_decision_retry():
         class FakeScanner:
             def run(self, progress_callback=None):
                 calls["scan"] += 1
+                if progress_callback:
+                    progress_callback({"processed": 2, "total": 2})
                 return {
                     "status": "COMPLETED",
                     "scan_status": "COMPLETED",
                     "scanned": 2,
                     "failed": 0,
-                    "results": [{"symbol": "TEST-EQ"}],
+                    "results": [
+                        {"symbol": "TEST-EQ", "swing_plan_id": 501},
+                        {"symbol": "TEST2-EQ", "swing_plan_id": 502},
+                    ],
                 }
 
         class FlakyDecisionRunner:
-            def run(self):
+            def run(self, plan_ids=None):
                 calls["decision"] += 1
+                assert plan_ids == [501, 502]
                 if calls["decision"] == 1:
                     raise RuntimeError("Injected decision failure")
                 return {"status": "COMPLETED", "approved": 1, "failed": 0}
@@ -2875,7 +3805,10 @@ def test_manual_stage_one_decision_retry():
         assert failed_run["operation_status"] == "DECISION_FAILED"
         assert failed_run["decision_status"] == "FAILED"
         assert "Injected decision failure" in failed_run["errors"]["decision"]
-        assert failed_run["results"] == [{"symbol": "TEST-EQ"}]
+        assert failed_run["results"] == [
+            {"symbol": "TEST-EQ", "swing_plan_id": 501},
+            {"symbol": "TEST2-EQ", "swing_plan_id": 502},
+        ]
 
         restored = WebScanController(
             run_repo=repo,
@@ -2891,7 +3824,10 @@ def test_manual_stage_one_decision_retry():
         assert retried["scan_status"] == "COMPLETED"
         assert retried["operation_status"] == "COMPLETED"
         assert retried["decision_status"] == "COMPLETED"
-        assert retried["results"] == [{"symbol": "TEST-EQ"}]
+        assert retried["results"] == [
+            {"symbol": "TEST-EQ", "swing_plan_id": 501},
+            {"symbol": "TEST2-EQ", "swing_plan_id": 502},
+        ]
         assert calls == {"scan": 1, "decision": 2}
 
 
@@ -2921,17 +3857,23 @@ def test_manual_stage_one_failure_and_duplicate_clicks():
         class PartialScanner:
             def run(self, progress_callback=None):
                 calls["scan"] += 1
+                if progress_callback:
+                    progress_callback({"processed": 1, "total": 2})
                 return {
                     "status": "PARTIAL",
                     "scan_status": "PARTIAL",
+                    "eligible_symbols": 2,
                     "scanned": 1,
                     "failed": 1,
-                    "results": [{"symbol": "GOOD-EQ"}],
+                    "results": [{
+                        "symbol": "GOOD-EQ",
+                        "swing_plan_id": 701,
+                    }],
                     "failed_symbols": [{"symbol": "BAD-EQ", "error": "offline"}],
                 }
 
         class MustNotRunDecisionRunner:
-            def run(self):
+            def run(self, plan_ids=None):
                 calls["decision"] += 1
                 raise AssertionError("DecisionRunner must not run after partial scan")
 
@@ -2954,8 +3896,125 @@ def test_manual_stage_one_failure_and_duplicate_clicks():
         assert final["scan_status"] == "PARTIAL"
         assert final["operation_status"] == "SCAN_PARTIAL"
         assert final["decision_status"] == "NOT_STARTED"
-        assert final["results"] == [{"symbol": "GOOD-EQ"}]
+        assert final["scan_loop_completed"] is False
+        assert final["decision_eligible"] is False
+        assert final["results"] == [{
+            "symbol": "GOOD-EQ",
+            "swing_plan_id": 701,
+        }]
         assert calls == {"scan": 1, "decision": 0}
+
+
+def test_manual_stage_one_valid_partial_retry_and_crash_gate():
+    from web.scan_control import WebScanController
+
+    class ImmediateThread:
+        def __init__(self, target, args, **kwargs):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _stage_one_test_repo(Path(tmp) / "algo.db")
+        calls = {"scan": 0, "decision": 0, "plan_ids": []}
+
+        class PartialScanner:
+            def run(self, progress_callback=None):
+                calls["scan"] += 1
+                progress_callback({"processed": 3, "total": 3})
+                return {
+                    "status": "PARTIAL",
+                    "scan_status": "PARTIAL",
+                    "eligible_symbols": 3,
+                    "scanned": 2,
+                    "failed": 1,
+                    "results": [
+                        {"symbol": "GOOD1-EQ", "swing_plan_id": 801},
+                        {"symbol": "GOOD2-EQ", "swing_plan_id": 802},
+                    ],
+                    "failed_symbols": [
+                        {"symbol": "BAD-EQ", "error": "temporary failure"}
+                    ],
+                }
+
+        class RetryDecisionRunner:
+            def run(self, plan_ids=None):
+                calls["decision"] += 1
+                calls["plan_ids"].append(list(plan_ids))
+                if calls["decision"] == 1:
+                    return {
+                        "status": "PARTIAL",
+                        "processed": 2,
+                        "approved": 1,
+                        "failed": 1,
+                        "ready_trades_created": 1,
+                    }
+                return {
+                    "status": "COMPLETED",
+                    "processed": 2,
+                    "approved": 2,
+                    "failed": 0,
+                    "ready_trades_created": 1,
+                }
+
+        controller = WebScanController(
+            run_repo=repo,
+            scanner_factory=PartialScanner,
+            decision_runner_factory=RetryDecisionRunner,
+            thread_factory=ImmediateThread,
+        )
+        partial = controller.start()
+        assert partial["scan_status"] == "PARTIAL"
+        assert partial["scan_loop_completed"] is True
+        assert partial["decision_eligible"] is True
+        assert partial["decision_status"] == "PARTIAL"
+        assert partial["operation_status"] == "DECISION_FAILED"
+        assert partial["errors"]["scan"] == [
+            {"symbol": "BAD-EQ", "error": "temporary failure"}
+        ]
+
+        retried = controller.retry_decisions()
+        assert retried["scan_status"] == "PARTIAL"
+        assert retried["status"] == "PARTIAL"
+        assert retried["decision_status"] == "COMPLETED"
+        assert retried["operation_status"] == "COMPLETED"
+        assert retried["qualified_plan_ids"] == [801, 802]
+        assert calls == {
+            "scan": 1,
+            "decision": 2,
+            "plan_ids": [[801, 802], [801, 802]],
+        }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _stage_one_test_repo(Path(tmp) / "algo.db")
+        calls = {"decision": 0}
+
+        class CrashedScanner:
+            def run(self, progress_callback=None):
+                if progress_callback:
+                    progress_callback({"processed": 1, "total": 2})
+                raise RuntimeError("Injected scanner interruption")
+
+        class MustNotRunDecisionRunner:
+            def run(self, plan_ids=None):
+                calls["decision"] += 1
+                raise AssertionError("DecisionRunner must not run")
+
+        controller = WebScanController(
+            run_repo=repo,
+            scanner_factory=CrashedScanner,
+            decision_runner_factory=MustNotRunDecisionRunner,
+            thread_factory=ImmediateThread,
+        )
+        state = controller.start()
+        assert state["scan_status"] == "FAILED"
+        assert state["scan_loop_completed"] is False
+        assert state["decision_eligible"] is False
+        assert state["decision_status"] == "NOT_STARTED"
+        assert state["operation_status"] == "FAILED"
+        assert calls["decision"] == 0
 
 
 def test_manual_stage_one_legacy_status_compatibility():
@@ -2980,7 +4039,7 @@ def test_manual_stage_one_legacy_status_compatibility():
                 return {"status": "COMPLETED", "scan_status": "COMPLETED"}
 
         class InspectingDecisionRunner:
-            def run(self):
+            def run(self, plan_ids=None):
                 state = controller_ref["controller"].status()
                 observed.update({
                     "status": state["status"],
@@ -3065,7 +4124,7 @@ def test_manual_stage_one_thread_launch_failures():
                 return {"status": "COMPLETED", "scan_status": "COMPLETED"}
 
         class FailedDecisionRunner:
-            def run(self):
+            def run(self, plan_ids=None):
                 raise RuntimeError("Injected decision failure")
 
         controller = WebScanController(
@@ -3106,6 +4165,8 @@ def test_workflow_pages_navigation_and_backend_reuse():
         "/trade-monitor", "/trade-history", "/order-history",
         "/scheduler", "/api/scan/start", "/api/scan/status",
         "/api/scan/retry-decisions", "/api/watchlist/evaluate-entries",
+        "/api/watchlist/cleanup/preview",
+        "/api/watchlist/cleanup/confirm",
     } <= route_paths
 
     templates = ROOT / "web" / "templates"
@@ -3127,11 +4188,16 @@ def test_workflow_pages_navigation_and_backend_reuse():
     assert "/api/scan/retry-decisions" in scanner
     assert 'data.operation_status === "RUNNING"' in scanner
     assert "/api/watchlist/evaluate-entries" in watchlist
-    assert "watchlistPageSize" in watchlist
+    assert "Clean Expired Records" in watchlist
+    assert "Confirm Cleanup" in watchlist
+    assert "decision_reason" in watchlist
+    assert 'data-table data-filter-column="4"' in watchlist
     assert "item.validations" in watchlist
     assert "Start Trade Monitor" in monitor and "Stop Trade Monitor" in monitor
     assert "disabled" in monitor
-    assert "not implemented yet" in monitor
+    assert 'id="startMonitor"' in monitor
+    assert 'id="stopMonitor"' in monitor
+    assert "/api/trade-monitor/${action}" in monitor
 
 
 def test_dashboard_uses_repository_counts():
@@ -3199,10 +4265,20 @@ def test_entry_executor():
             self.trade["status"] = "ENTRY_IN_PROGRESS"
             return True
 
+        def restore_ready_if_entry_in_progress(self, trade_id):
+            if self.trade["status"] != "ENTRY_IN_PROGRESS":
+                return False
+            self.trade["status"] = "READY"
+            return True
+
     class FakeOrderRepository:
         def __init__(self):
             self.orders = []
             self.audits = []
+            self.status_at_create = []
+            self.fail_before_create = False
+            self.fail_after_create = False
+            self.trade_repository = None
 
         def fetch_by_trade(self, trade_id):
             return [
@@ -3211,7 +4287,14 @@ def test_entry_executor():
             ]
 
         def create_order(self, order):
+            self.status_at_create.append(
+                (self.trade_repository or trade_repo).trade["status"]
+            )
+            if self.fail_before_create:
+                raise RuntimeError("Create failed before persistence.")
             self.orders.append(dict(order))
+            if self.fail_after_create:
+                raise RuntimeError("Create result was ambiguous.")
             return len(self.orders)
 
         def update_order_status(self, **kwargs):
@@ -3256,6 +4339,7 @@ def test_entry_executor():
     assert trade_repo.trade["status"] == "ENTRY_IN_PROGRESS"
     assert len(order_repo.orders) == 1
     assert len(order_repo.audits) == 1
+    assert order_repo.status_at_create == ["ENTRY_IN_PROGRESS"]
 
     # Duplicate submission blocked by trade status
     duplicate = executor.execute(101)
@@ -3272,13 +4356,811 @@ def test_entry_executor():
     assert blocked["success"] is False
     assert len(order_repo.orders) == 1
 
+    # A definite pre-persistence failure can restore READY for a later retry.
+    retry_trade_repo = FakeTradeRepository()
+    retry_order_repo = FakeOrderRepository()
+    retry_order_repo.trade_repository = retry_trade_repo
+    retry_order_repo.fail_before_create = True
+    retry_executor = EntryExecutor(retry_trade_repo, retry_order_repo)
+    failed_before_persist = retry_executor.execute(
+        101,
+        paper_fill_price=250,
+    )
+    assert failed_before_persist["success"] is False
+    assert retry_trade_repo.trade["status"] == "READY"
+    assert retry_order_repo.orders == []
+
+    # If create_order may have persisted, keep the claim and block retries.
+    ambiguous_trade_repo = FakeTradeRepository()
+    ambiguous_order_repo = FakeOrderRepository()
+    ambiguous_order_repo.trade_repository = ambiguous_trade_repo
+    ambiguous_order_repo.fail_after_create = True
+    ambiguous_executor = EntryExecutor(
+        ambiguous_trade_repo,
+        ambiguous_order_repo,
+    )
+    ambiguous = ambiguous_executor.execute(
+        101,
+        paper_fill_price=250,
+    )
+    assert ambiguous["success"] is False
+    assert ambiguous_trade_repo.trade["status"] == "ENTRY_IN_PROGRESS"
+    assert len(ambiguous_order_repo.orders) == 1
+    assert ambiguous_executor.execute(101)["success"] is False
+    assert len(ambiguous_order_repo.orders) == 1
+
+    # Monitor-originated execution must never fall through to LIVE mode.
+    from unittest.mock import patch
+    import config.trading_config as trading_config
+    paper_only_trade_repo = FakeTradeRepository()
+    paper_only_order_repo = FakeOrderRepository()
+    paper_only_order_repo.trade_repository = paper_only_trade_repo
+    paper_only_executor = EntryExecutor(
+        paper_only_trade_repo,
+        paper_only_order_repo,
+    )
+    with patch.object(trading_config, "PAPER_TRADE", False):
+        paper_only_result = paper_only_executor.execute(
+            101,
+            paper_fill_price=250,
+            paper_only=True,
+        )
+    assert paper_only_result["success"] is False
+    assert paper_only_order_repo.orders == []
+    assert paper_only_trade_repo.trade["status"] == "READY"
+
     print("PAPER entry execution: OK")
     print("Trade lifecycle transition: OK")
     print("Duplicate entry protection: OK")
     print("Unknown trade rejection: OK")
     print("Existing pending order protection: OK")
+    print("Atomic PAPER claim and ambiguous create recovery: OK")
 
 
+def test_trade_repository_atomic_entry_restore():
+    from repositories.trade_repository import TradeRepository
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "trade_claims.db"
+        connection = sqlite3.connect(db_path)
+        connection.execute("""
+            CREATE TABLE tradefriend_trades (
+                id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL,
+                updated_at TEXT
+            )
+        """)
+        connection.executemany(
+            "INSERT INTO tradefriend_trades (id, status) VALUES (?, ?)",
+            [(1, "READY"), (2, "ENTRY_IN_PROGRESS")],
+        )
+        connection.commit()
+        connection.close()
+
+        repository = TradeRepository.__new__(TradeRepository)
+        repository.db_path = str(db_path)
+
+        assert repository.restore_ready_if_entry_in_progress(1) is False
+        assert repository.restore_ready_if_entry_in_progress(2) is True
+
+        connection = sqlite3.connect(db_path)
+        try:
+            statuses = dict(connection.execute(
+                "SELECT id, status FROM tradefriend_trades"
+            ))
+        finally:
+            connection.close()
+        assert statuses == {1: "READY", 2: "READY"}
+
+
+def _make_ready_monitor_fixture(
+    *,
+    ltp=100.0,
+    plan_status="APPROVED",
+    expiry_date=None,
+    latest_plan_id=501,
+    quote_error=None,
+    quote_symbol="TEST-EQ",
+    active_trade_exists=False,
+    existing_orders=None,
+    fail_after_create=False,
+):
+    from copy import deepcopy
+
+    from core.ready_trade_monitor import ReadyTradeMonitor
+
+    trade = {
+        "id": 101,
+        "symbol": "TEST-EQ",
+        "side": "BUY",
+        "status": "READY",
+        "swing_plan_id": 501,
+        "planned_entry": 100.0,
+        "entry": 100.0,
+        "qty": 5,
+        "initial_qty": 5,
+        "remaining_qty": 5,
+        "sl": 90.0,
+        "target": 120.0,
+    }
+
+    class FakeTradeRepository:
+        def __init__(self):
+            self.trade = deepcopy(trade)
+            self.active_trade_exists = active_trade_exists
+            self.applied_entry_fills = []
+            self.invalidate_calls = []
+
+        def fetch_by_id(self, trade_id):
+            return (
+                deepcopy(self.trade)
+                if int(trade_id) == self.trade["id"] else None
+            )
+
+        def fetch_ready_trades(self):
+            return (
+                [deepcopy(self.trade)]
+                if self.trade["status"] == "READY" else []
+            )
+
+        def fetch_active_trades(self):
+            if self.trade["status"] in {
+                "READY", "ENTRY_IN_PROGRESS", "OPEN", "PARTIAL"
+            }:
+                return [deepcopy(self.trade)]
+            return []
+
+        def has_open_trade(self, symbol, include_ready=True):
+            return self.active_trade_exists
+
+        def promote_if_ready(self, trade_id):
+            if (
+                int(trade_id) != self.trade["id"]
+                or self.trade["status"] != "READY"
+            ):
+                return False
+            self.trade["status"] = "ENTRY_IN_PROGRESS"
+            return True
+
+        def restore_ready_if_entry_in_progress(self, trade_id):
+            if self.trade["status"] != "ENTRY_IN_PROGRESS":
+                return False
+            self.trade["status"] = "READY"
+            return True
+
+        def apply_entry_fill(
+            self,
+            trade_id,
+            order_id,
+            filled_qty,
+            avg_price,
+            complete=False,
+            failed=False,
+        ):
+            if self.trade["status"] not in {
+                "ENTRY_IN_PROGRESS", "PARTIAL", "OPEN", "INVALID"
+            }:
+                return False
+            self.applied_entry_fills.append({
+                "trade_id": trade_id,
+                "order_id": order_id,
+                "filled_qty": filled_qty,
+                "avg_price": avg_price,
+                "complete": complete,
+                "failed": failed,
+            })
+            self.trade["entry"] = avg_price
+            self.trade["qty"] = filled_qty
+            self.trade["remaining_qty"] = filled_qty
+            self.trade["status"] = "OPEN" if complete else "PARTIAL"
+            return True
+
+        def invalidate_trade(self, trade_id, reason):
+            self.invalidate_calls.append((trade_id, reason))
+            if self.trade["status"] != "READY":
+                return False
+            self.trade["status"] = "INVALID"
+            self.trade["invalid_reason"] = reason
+            return True
+
+    class FakeSwingPlanRepository:
+        def fetch_by_id(self, plan_id):
+            if str(plan_id) != "501":
+                return None
+            return {
+                "id": 501,
+                "symbol": "TEST-EQ",
+                "status": plan_status,
+                "expiry_date": expiry_date,
+                "sl": 90.0,
+            }
+
+        def get_valid_approved_plan_ids(self, today):
+            if plan_status != "APPROVED":
+                return set()
+            if expiry_date and expiry_date < today:
+                return set()
+            return {501}
+
+        def get_latest_approved_plan_id_by_symbol(self, symbol):
+            return latest_plan_id
+
+    class FakeStockRepository:
+        def get_active_symbol(self, symbol):
+            return {
+                "symbol": symbol,
+                "trading_symbol": "TEST-EQ",
+                "token": "123",
+            }
+
+    class FakeOrderRepository:
+        def __init__(self):
+            self.orders = deepcopy(existing_orders or [])
+            self.audits = []
+            self.create_calls = 0
+            self.status_at_create = []
+            self.fail_after_create = fail_after_create
+
+        def fetch_by_trade(self, trade_id):
+            return deepcopy([
+                order for order in self.orders
+                if int(order["trade_id"]) == int(trade_id)
+            ])
+
+        def fetch_by_id(self, order_id):
+            for order in self.orders:
+                if str(order.get("id")) == str(order_id):
+                    return deepcopy(order)
+            return None
+
+        def create_order(self, order):
+            assert trade_repo.trade["status"] == "ENTRY_IN_PROGRESS"
+            self.create_calls += 1
+            self.status_at_create.append(trade_repo.trade["status"])
+            order = deepcopy(order)
+            order["id"] = max(
+                [int(item.get("id") or 0) for item in self.orders] or [0]
+            ) + 1
+            self.orders.append(order)
+            if self.fail_after_create:
+                raise RuntimeError("Ambiguous order persistence result.")
+            return order["id"]
+
+        def record_audit(self, audit):
+            self.audits.append(deepcopy(audit))
+            return len(self.audits)
+
+        def update_order_status(
+            self,
+            order_id,
+            status,
+            filled_qty=None,
+            avg_price=None,
+            rejection_reason=None,
+        ):
+            for order in self.orders:
+                if str(order.get("id")) == str(order_id):
+                    order["status"] = status
+                    if filled_qty is not None:
+                        order["filled_qty"] = filled_qty
+                    if avg_price is not None:
+                        order["avg_price"] = avg_price
+                    return True
+            return False
+
+        def update_reconciliation(
+            self,
+            order_id,
+            retry_count,
+            error,
+        ):
+            return True
+
+    class FakeSettingsRepository:
+        def __init__(self):
+            self.fills = []
+
+        def apply_order_capital_fill(
+            self,
+            order_id,
+            leg_type,
+            filled_qty,
+            avg_price,
+        ):
+            self.fills.append(
+                (order_id, leg_type, filled_qty, avg_price)
+            )
+
+    class FakeTradeHistoryRepository:
+        pass
+
+    class FakeQuoteProvider:
+        def get_ltp(self, *args):
+            if quote_error:
+                raise quote_error
+            return {
+                "ltp": ltp,
+                "response_symbol": quote_symbol,
+            }
+
+    trade_repo = FakeTradeRepository()
+    order_repo = FakeOrderRepository()
+    settings_repo = FakeSettingsRepository()
+    monitor = ReadyTradeMonitor(
+        trade_repo=trade_repo,
+        swing_plan_repo=FakeSwingPlanRepository(),
+        stock_repo=FakeStockRepository(),
+        order_repo=order_repo,
+        settings_repo=settings_repo,
+        trade_history_repo=FakeTradeHistoryRepository(),
+        quote_provider=FakeQuoteProvider(),
+    )
+    return monitor, trade_repo, order_repo, settings_repo
+
+
+def test_ready_trade_monitor_price_boundaries():
+    from unittest.mock import patch
+    import config.trading_config as trading_config
+
+    cases = (
+        (99.99, "WAITING", "READY", 0),
+        (100.00, "RECONCILED", "OPEN", 1),
+        (102.00, "RECONCILED", "OPEN", 1),
+        (102.01, "WAITING", "READY", 0),
+    )
+
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        for ltp, expected_result, expected_trade_status, order_count in cases:
+            monitor, trade_repo, order_repo, settings_repo = (
+                _make_ready_monitor_fixture(ltp=ltp)
+            )
+            result = monitor.run_cycle()
+
+            assert result["results"][0]["status"] == expected_result
+            assert trade_repo.trade["status"] == expected_trade_status
+            assert order_repo.create_calls == order_count
+            assert len(trade_repo.applied_entry_fills) == order_count
+            assert len(settings_repo.fills) == order_count
+            if order_count:
+                assert order_repo.status_at_create == [
+                    "ENTRY_IN_PROGRESS"
+                ]
+
+
+def test_ready_trade_monitor_invalid_quote_and_plan():
+    from datetime import date, timedelta
+    from unittest.mock import patch
+
+    import config.trading_config as trading_config
+
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    scenarios = (
+        {
+            "kwargs": {"ltp": 0},
+            "expected_status": "WAITING",
+        },
+        {
+            "kwargs": {"quote_error": RuntimeError("NSE unavailable")},
+            "expected_status": "WAITING",
+        },
+        {
+            "kwargs": {"quote_symbol": "OTHER"},
+            "expected_status": "WAITING",
+        },
+        {
+            "kwargs": {
+                "plan_status": "APPROVED",
+                "expiry_date": yesterday,
+            },
+            "expected_status": "INVALIDATED",
+        },
+        {
+            "kwargs": {"plan_status": "EXPIRED"},
+            "expected_status": "INVALIDATED",
+        },
+        {
+            "kwargs": {"latest_plan_id": 999},
+            "expected_status": "BLOCKED",
+        },
+    )
+
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        for scenario in scenarios:
+            monitor, trade_repo, order_repo, _ = (
+                _make_ready_monitor_fixture(**scenario["kwargs"])
+            )
+            result = monitor.run_cycle()
+
+            assert result["results"][0]["status"] == (
+                scenario["expected_status"]
+            )
+            if scenario["expected_status"] == "INVALIDATED":
+                assert trade_repo.trade["status"] == "INVALID"
+                assert len(trade_repo.invalidate_calls) == 1
+                retry = monitor.run_cycle()
+                assert retry["processed"] == 0
+                assert len(trade_repo.invalidate_calls) == 1
+            else:
+                assert trade_repo.trade["status"] == "READY"
+                assert trade_repo.invalidate_calls == []
+            assert order_repo.create_calls == 0
+
+        monitor, trade_repo, order_repo, _ = _make_ready_monitor_fixture(
+            ltp=89.99
+        )
+        below_sl = monitor.run_cycle()
+        assert below_sl["results"][0]["status"] == "INVALIDATED"
+        assert trade_repo.trade["status"] == "INVALID"
+        assert "below planned stop loss" in (
+            trade_repo.trade["invalid_reason"]
+        )
+        assert order_repo.create_calls == 0
+
+        monitor, trade_repo, order_repo, _ = _make_ready_monitor_fixture(
+            ltp=90.0
+        )
+        at_sl = monitor.run_cycle()
+        assert at_sl["results"][0]["status"] == "WAITING"
+        assert trade_repo.trade["status"] == "READY"
+        assert trade_repo.invalidate_calls == []
+
+
+def test_ready_trade_monitor_order_recovery():
+    from unittest.mock import patch
+
+    import config.trading_config as trading_config
+
+    persisted_order = {
+        "id": 901,
+        "trade_id": 101,
+        "broker": "PAPER",
+        "broker_order_id": "PAPER-901",
+        "leg_type": "ENTRY",
+        "order_mode": "PAPER",
+        "side": "BUY",
+        "qty": 5,
+        "filled_qty": 0,
+        "avg_price": 0,
+        "status": "PENDING",
+        "paper_fill_qty": 5,
+        "paper_fill_price": 100.75,
+    }
+
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        monitor, trade_repo, order_repo, settings_repo = (
+            _make_ready_monitor_fixture(
+                existing_orders=[persisted_order],
+            )
+        )
+        result = monitor.run_cycle()
+
+        assert result["results"][0]["status"] == "RECONCILED"
+        assert trade_repo.trade["status"] == "OPEN"
+        assert order_repo.create_calls == 0
+        assert trade_repo.applied_entry_fills == [{
+            "trade_id": 101,
+            "order_id": 901,
+            "filled_qty": 5,
+            "avg_price": 100.75,
+            "complete": True,
+            "failed": False,
+        }]
+        assert settings_repo.fills == [
+            (901, "ENTRY", 5, 100.75)
+        ]
+
+        ambiguous_order = dict(persisted_order)
+        ambiguous_order["paper_fill_price"] = None
+        monitor, trade_repo, order_repo, _ = (
+            _make_ready_monitor_fixture(
+                existing_orders=[ambiguous_order],
+            )
+        )
+        ambiguous = monitor.run_cycle()
+        assert ambiguous["results"][0]["status"] == (
+            "PENDING_RECONCILIATION"
+        )
+        assert trade_repo.trade["status"] == "ENTRY_IN_PROGRESS"
+        assert order_repo.create_calls == 0
+
+        monitor, trade_repo, order_repo, _ = (
+            _make_ready_monitor_fixture(
+                ltp=100,
+                fail_after_create=True,
+            )
+        )
+        first_attempt = monitor.run_cycle()
+        assert first_attempt["results"][0]["status"] == (
+            "EXECUTION_FAILED"
+        )
+        assert trade_repo.trade["status"] == "ENTRY_IN_PROGRESS"
+        recovered_attempt = monitor.run_cycle()
+        assert recovered_attempt["results"][0]["status"] == "RECONCILED"
+        assert trade_repo.trade["status"] == "OPEN"
+        assert order_repo.create_calls == 1
+
+        second_order = dict(persisted_order)
+        second_order["id"] = 902
+        second_order["broker_order_id"] = "PAPER-902"
+        monitor, trade_repo, order_repo, _ = (
+            _make_ready_monitor_fixture(
+                existing_orders=[persisted_order, second_order],
+            )
+        )
+        multiple = monitor.run_cycle()
+        assert multiple["results"][0]["status"] == (
+            "PENDING_RECONCILIATION"
+        )
+        assert trade_repo.trade["status"] == "ENTRY_IN_PROGRESS"
+        assert order_repo.create_calls == 0
+
+
+def test_ready_trade_monitor_repeated_cycle_and_active_exclusion():
+    from unittest.mock import patch
+
+    import config.trading_config as trading_config
+
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        monitor, trade_repo, order_repo, _ = (
+            _make_ready_monitor_fixture(ltp=100)
+        )
+        first = monitor.run_cycle()
+        second = monitor.run_cycle()
+        assert first["results"][0]["status"] == "RECONCILED"
+        assert second["processed"] == 0
+        assert order_repo.create_calls == 1
+
+        monitor, trade_repo, order_repo, _ = (
+            _make_ready_monitor_fixture(
+                ltp=100,
+                active_trade_exists=True,
+            )
+        )
+        blocked = monitor.run_cycle()
+        assert blocked["results"][0]["status"] == "WAITING"
+        assert trade_repo.trade["status"] == "READY"
+        assert order_repo.create_calls == 0
+
+
+def test_entry_executor_atomic_claim_concurrency():
+    import threading
+    from copy import deepcopy
+    from unittest.mock import patch
+
+    import config.trading_config as trading_config
+    from core.entry_executor import EntryExecutor
+
+    class FakeTradeRepository:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.trade = {
+                "id": 101,
+                "symbol": "TEST-EQ",
+                "side": "BUY",
+                "qty": 5,
+                "entry": 100,
+                "status": "READY",
+            }
+
+        def fetch_by_id(self, trade_id):
+            with self.lock:
+                return deepcopy(self.trade)
+
+        def promote_if_ready(self, trade_id):
+            with self.lock:
+                if self.trade["status"] != "READY":
+                    return False
+                self.trade["status"] = "ENTRY_IN_PROGRESS"
+                return True
+
+        def restore_ready_if_entry_in_progress(self, trade_id):
+            with self.lock:
+                if self.trade["status"] != "ENTRY_IN_PROGRESS":
+                    return False
+                self.trade["status"] = "READY"
+                return True
+
+    class FakeOrderRepository:
+        def __init__(self, trade_repo):
+            self.trade_repo = trade_repo
+            self.orders = []
+            self.lock = threading.Lock()
+            self.read_barrier = threading.Barrier(2)
+            self.read_count = 0
+
+        def fetch_by_trade(self, trade_id):
+            with self.lock:
+                result = deepcopy(self.orders)
+                should_wait = self.read_count < 2
+                self.read_count += 1
+            if should_wait:
+                self.read_barrier.wait(timeout=2)
+            return result
+
+        def create_order(self, order):
+            assert self.trade_repo.trade["status"] == (
+                "ENTRY_IN_PROGRESS"
+            )
+            with self.lock:
+                self.orders.append(deepcopy(order))
+                return len(self.orders)
+
+        def record_audit(self, audit):
+            return True
+
+    trade_repo = FakeTradeRepository()
+    order_repo = FakeOrderRepository(trade_repo)
+    executor = EntryExecutor(trade_repo, order_repo)
+    results = []
+
+    def execute():
+        results.append(executor.execute(101, paper_fill_price=100))
+
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        workers = [
+            threading.Thread(target=execute),
+            threading.Thread(target=execute),
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=3)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert sum(bool(result.get("success")) for result in results) == 1
+    assert len(order_repo.orders) == 1
+    assert trade_repo.trade["status"] == "ENTRY_IN_PROGRESS"
+
+
+def test_monitor_cycle_lifecycle_and_isolation():
+    import threading
+    import time
+    from unittest.mock import patch
+
+    import config.trading_config as trading_config
+    import core.trade_scheduler as scheduler_module
+    import core.watchlist_entry_service as watchlist_module
+    import web.main as web_main
+    import web.monitor_control as monitor_module
+    from core.paper_monitor_cycle import PaperMonitorCycle
+    from core.trade_scheduler import TradeScheduler
+    from web.monitor_control import WebTradeMonitorController
+
+    calls = []
+    cycle_started = threading.Event()
+    finish_cycle = threading.Event()
+
+    def blocking_cycle():
+        calls.append("cycle")
+        cycle_started.set()
+        finish_cycle.wait(timeout=2)
+        return {"status": "COMPLETED"}
+
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        controller = WebTradeMonitorController(blocking_cycle)
+        controller.MONITOR_INTERVAL_SECONDS = 0.01
+        started = controller.start()
+        assert started["state"] == "RUNNING"
+        assert cycle_started.wait(timeout=1)
+        stopping = controller.stop()
+        assert stopping["state"] == "STOPPING"
+        finish_cycle.set()
+        controller._thread.join(timeout=2)
+        assert controller.status()["state"] == "STOPPED"
+        time.sleep(0.03)
+        assert calls == ["cycle"]
+
+    disabled_calls = []
+    with patch.object(trading_config, "PAPER_TRADE", False):
+        disabled = WebTradeMonitorController(
+            lambda: disabled_calls.append("cycle")
+        )
+        assert disabled.start()["state"] == "STOPPED"
+        assert disabled_calls == []
+
+    cycle_events = []
+
+    class FakeReadyMonitor:
+        def run_cycle(self):
+            cycle_events.append("ready")
+            return {"status": "COMPLETED"}
+
+    cycle = PaperMonitorCycle(
+        exit_cycle=lambda: (
+            cycle_events.append("exit") or {"status": "COMPLETED"}
+        ),
+        ready_monitor_factory=FakeReadyMonitor,
+    )
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        cycle_result = cycle.run()
+    assert cycle_result["status"] == "COMPLETED"
+    assert cycle_events == ["exit", "ready"]
+
+    concurrent_started = threading.Event()
+    finish_concurrent = threading.Event()
+    concurrent_ready_calls = []
+
+    def slow_exit_cycle():
+        concurrent_started.set()
+        finish_concurrent.wait(timeout=2)
+        return {"status": "COMPLETED"}
+
+    class CountingReadyMonitor:
+        def run_cycle(self):
+            concurrent_ready_calls.append("ready")
+            return {"status": "COMPLETED"}
+
+    serialized_cycle = PaperMonitorCycle(
+        exit_cycle=slow_exit_cycle,
+        ready_monitor_factory=CountingReadyMonitor,
+    )
+    with patch.object(trading_config, "PAPER_TRADE", True):
+        first_result = []
+        worker = threading.Thread(
+            target=lambda: first_result.append(serialized_cycle.run())
+        )
+        worker.start()
+        assert concurrent_started.wait(timeout=1)
+        overlapping = serialized_cycle.run()
+        assert overlapping["status"] == "BUSY"
+        finish_concurrent.set()
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert first_result[0]["status"] == "COMPLETED"
+    assert concurrent_ready_calls == ["ready"]
+
+    # The monitor-only wiring calls only the existing exit cycle helper.
+    class ClosableReadyMonitor(FakeReadyMonitor):
+        def close(self):
+            pass
+
+    with (
+        patch.object(trading_config, "PAPER_TRADE", True),
+        patch.object(
+            TradeScheduler,
+            "_run_paper_trade_monitoring",
+            return_value={"status": "COMPLETED"},
+        ) as exit_cycle,
+        patch.object(
+            TradeScheduler,
+            "start",
+            side_effect=AssertionError("Full scheduler must not start."),
+        ),
+        patch.object(
+            scheduler_module,
+            "DailyScanner",
+            side_effect=AssertionError("Scanner must not start."),
+        ),
+        patch.object(
+            scheduler_module,
+            "DecisionRunner",
+            side_effect=AssertionError("DecisionRunner must not start."),
+        ),
+        patch.object(
+            watchlist_module,
+            "WatchlistEntryService",
+            side_effect=AssertionError(
+                "WatchlistEntryService must not be invoked."
+            ),
+        ),
+        patch.object(
+            monitor_module,
+            "_build_ready_monitor",
+            return_value=ClosableReadyMonitor(),
+        ),
+    ):
+        monitor_result = monitor_module._run_monitor_cycle()
+    assert monitor_result["status"] == "COMPLETED"
+    exit_cycle.assert_called_once()
+
+    route_methods = {
+        (route.path, method)
+        for route in web_main.app.routes
+        for method in (getattr(route, "methods", None) or ())
+    }
+    assert ("/api/trade-monitor/status", "GET") in route_methods
+    assert ("/api/trade-monitor/start", "POST") in route_methods
+    assert ("/api/trade-monitor/stop", "POST") in route_methods
 
 def test_watchlist_entry_evaluation():
     from copy import deepcopy
@@ -3327,6 +5209,14 @@ def test_watchlist_entry_evaluation():
         def get_latest_approved_plan_id_by_symbol(self, symbol):
             return self.latest_plan_id
 
+        def fetch_latest_entry_plan_by_symbol(self, symbol):
+            return {
+                "id": 501,
+                "symbol": symbol,
+                "status": self.status,
+                "entry": 100,
+            }
+
     class FakeTradeRepository:
         def __init__(self, trades):
             self.trades = deepcopy(trades)
@@ -3335,11 +5225,27 @@ def test_watchlist_entry_evaluation():
             return deepcopy(self.trades)
 
     class FakeQuoteProvider:
-        def __init__(self, ltp, returned_symbol="TEST"):
+        def __init__(
+            self,
+            ltp,
+            returned_symbol="TEST",
+            response=None,
+            exception=None,
+            use_custom_response=False,
+        ):
             self.ltp = ltp
             self.returned_symbol = returned_symbol
+            self.response = response
+            self.exception = exception
+            self.use_custom_response = use_custom_response
+            self.calls = []
 
         def get_ltp(self, **kwargs):
+            self.calls.append(kwargs)
+            if self.exception is not None:
+                raise self.exception
+            if self.use_custom_response:
+                return deepcopy(self.response)
             return {
                 "ltp": self.ltp,
                 "symbol": "TEST-EQ",
@@ -3403,11 +5309,15 @@ def test_watchlist_entry_evaluation():
         plan_exists=True,
         latest_plan_id=501,
         returned_symbol="TEST",
+        include_trade=True,
+        quote_response=None,
+        use_custom_quote_response=False,
+        quote_exception=None,
     ):
         watchlist_repo = FakeWatchlistRepository([{
             "id": 11, "symbol": "TEST-EQ", "status": watchlist_status,
         }])
-        trade_repo = FakeTradeRepository([{
+        trades = [{
             "id": 101,
             "symbol": "TEST-EQ",
             "side": "BUY",
@@ -3415,9 +5325,17 @@ def test_watchlist_entry_evaluation():
             "swing_plan_id": 501,
             "planned_entry": 100,
             "entry": 100,
-        }])
+        }] if include_trade else []
+        trade_repo = FakeTradeRepository(trades)
         order_repo = FakeOrderRepository(include_pending)
         executor = FakeEntryExecutor(order_repo)
+        quote_provider = FakeQuoteProvider(
+            ltp,
+            returned_symbol,
+            response=quote_response,
+            exception=quote_exception,
+            use_custom_response=use_custom_quote_response,
+        )
         service = WatchlistEntryService(
             watchlist_repo=watchlist_repo,
             swing_plan_repo=FakeSwingPlanRepository(
@@ -3427,7 +5345,7 @@ def test_watchlist_entry_evaluation():
                 latest_plan_id=latest_plan_id,
             ),
             trade_repo=trade_repo,
-            quote_provider=FakeQuoteProvider(ltp, returned_symbol),
+            quote_provider=quote_provider,
             entry_executor=executor,
             order_repo=order_repo,
             order_reconciler_factory=lambda status_provider: FakeReconciler(),
@@ -3444,6 +5362,17 @@ def test_watchlist_entry_evaluation():
             assert item["validations"]["quote_valid"]["status"] == "PASSED"
             assert item["returned_quote_symbol"] == "TEST"
             assert result["summary"]["fully_evaluated"] == 1
+            assert result["summary"]["trade_lookup_attempted"] == 1
+            assert result["summary"]["trade_linked"] == 1
+            assert result["summary"]["trade_not_linked"] == 0
+            assert result["summary"]["quote_requests_attempted"] == 1
+            assert result["summary"]["quote_retrieval_successful"] == 1
+            assert result["summary"]["quote_retrieval_failed"] == 0
+            assert result["summary"]["quote_validation_passed"] == 1
+            assert result["summary"]["quote_validation_failed"] == 0
+            assert result["summary"]["entry_range_matched"] == 1
+            assert result["summary"]["entry_range_mismatched"] == 0
+            assert result["summary"]["early_exits"] == 0
             assert executor.calls == [(101, float(ltp))]
 
         for ltp in (99.99, 102.01):
@@ -3455,6 +5384,8 @@ def test_watchlist_entry_evaluation():
             assert item["validations"]["entry_range_match"]["status"] == "FAILED"
             assert executor.calls == []
             assert watchlist_repo.items == original_items
+            assert result["summary"]["entry_range_matched"] == 0
+            assert result["summary"]["entry_range_mismatched"] == 1
 
         service, watchlist_repo, executor, _ = make_service(
             99, watchlist_status="WAITING"
@@ -3464,6 +5395,131 @@ def test_watchlist_entry_evaluation():
         assert result["results"][0]["status"] == "WAITING"
         assert watchlist_repo.items == original_items
         assert executor.calls == []
+
+        service, _, executor, _ = make_service(100, include_trade=False)
+        with patch(
+            "core.watchlist_entry_service.logger.warning"
+        ) as warning_log, patch(
+            "core.watchlist_entry_service.logger.info"
+        ) as missing_info_log:
+            missing_trade_result = service.evaluate()
+        waiting_without_trade = missing_trade_result["results"][0]
+        assert waiting_without_trade["status"] == "WAITING"
+        assert waiting_without_trade["plan_entry"] == 100
+        assert waiting_without_trade["planned_entry"] == 100
+        assert waiting_without_trade["entry_range"] == {
+        "minimum": 100,
+        "maximum": 102,
+        }
+        assert "ltp" not in waiting_without_trade
+        assert service.quote_provider.calls == []
+        assert missing_trade_result["summary"]["trade_lookup_attempted"] == 1
+        assert missing_trade_result["summary"]["trade_linked"] == 0
+        assert missing_trade_result["summary"]["trade_not_linked"] == 1
+        assert missing_trade_result["summary"]["quote_requests_attempted"] == 0
+        assert (
+            waiting_without_trade["validations"]["quote_valid"]["status"]
+            == "NOT_CHECKED"
+        )
+        assert waiting_without_trade["quote_retrieval_status"] == "NOT_ATTEMPTED"
+        warning_messages = [
+            str(call.args[0]) for call in warning_log.call_args_list
+        ]
+        assert any("TRADE_NOT_LINKED" in message for message in warning_messages)
+        stop_calls = [
+            call for call in missing_info_log.call_args_list
+            if "PIPELINE_STOP" in str(call.args[0])
+        ]
+        assert len(stop_calls) == 1
+        assert "QUOTE_RETRIEVAL" in str(stop_calls[0].args)
+        assert missing_trade_result["summary"]["early_exits"] == 1
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100,
+            quote_response=None,
+            use_custom_quote_response=True,
+        )
+        empty_quote = service.evaluate()
+        empty_item = empty_quote["results"][0]
+        assert empty_item["status"] == "PROCESSING_ERROR"
+        assert empty_item["quote_retrieval_status"] == "FAILED"
+        assert empty_item["validations"]["quote_valid"]["status"] == "FAILED"
+        assert empty_quote["summary"]["quote_requests_attempted"] == 1
+        assert empty_quote["summary"]["quote_retrieval_failed"] == 1
+        assert empty_quote["summary"]["quote_validation_failed"] == 1
+        assert empty_quote["summary"]["early_exits"] == 0
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100,
+            quote_response={
+                "ltp": 0,
+                "response_symbol": "TEST",
+                "status": "OK",
+            },
+            use_custom_quote_response=True,
+        )
+        invalid_ltp = service.evaluate()
+        invalid_item = invalid_ltp["results"][0]
+        assert invalid_item["status"] == "PROCESSING_ERROR"
+        assert invalid_item["quote_retrieval_status"] == "SUCCESS"
+        assert invalid_item["validations"]["quote_valid"]["status"] == "FAILED"
+        assert invalid_ltp["summary"]["quote_retrieval_successful"] == 1
+        assert invalid_ltp["summary"]["quote_validation_failed"] == 1
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100,
+            quote_exception=RuntimeError("Injected quote-provider failure"),
+        )
+        with patch(
+            "core.watchlist_entry_service.logger.exception"
+        ) as error_log:
+            quote_exception = service.evaluate()
+        exception_item = quote_exception["results"][0]
+        assert exception_item["status"] == "PROCESSING_ERROR"
+        assert exception_item["quote_retrieval_status"] == "FAILED"
+        assert quote_exception["summary"]["quote_requests_attempted"] == 1
+        assert quote_exception["summary"]["quote_retrieval_failed"] == 1
+        assert any(
+            "QUOTE_ERROR" in str(call.args[0])
+            for call in error_log.call_args_list
+        )
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(
+            100,
+            returned_symbol="OTHER",
+        )
+        mismatched_quote = service.evaluate()
+        mismatched_item = mismatched_quote["results"][0]
+        assert mismatched_item["status"] == "PROCESSING_ERROR"
+        assert mismatched_quote["summary"]["quote_validation_failed"] == 1
+        assert mismatched_quote["summary"]["entry_range_mismatched"] == 0
+        assert executor.calls == []
+
+        service, _, executor, _ = make_service(100)
+        with patch("core.watchlist_entry_service.logger.info") as info_log:
+            logged_success = service.evaluate()
+        assert logged_success["results"][0]["status"] == "EXECUTED"
+        info_messages = [
+            str(call.args[0]) for call in info_log.call_args_list
+        ]
+        for expected_stage in (
+            "QUOTE_REQUEST_START",
+            "QUOTE_RESPONSE",
+            "ENTRY_PRICE_VALIDATION",
+            "FINAL_DECISION",
+        ):
+            assert any(
+                expected_stage in message for message in info_messages
+            )
+        assert service.quote_provider.calls == [{
+            "exchange": "NSE",
+            "trading_symbol": "TEST-EQ",
+        }]
+        assert executor.calls == [(101, 100.0)]
 
         service, _, executor, _ = make_service(100, watchlist_status="ARCHIVED")
         result = service.evaluate()
@@ -3480,6 +5536,7 @@ def test_watchlist_entry_evaluation():
             result = service.evaluate()
             assert result["results"][0]["status"] == "ALREADY_ACTIVE"
             assert executor.calls == []
+            assert service.quote_provider.calls == []
 
         service, _, executor, _ = make_service(
             100,
@@ -3500,12 +5557,14 @@ def test_watchlist_entry_evaluation():
         assert expired_result["validations"]["plan_not_expired"]["status"] == "FAILED"
         assert expired_result["validations"]["latest_approved_plan"]["status"] == "NOT_CHECKED"
         assert expired_result["validations"]["quote_valid"]["status"] == "NOT_CHECKED"
+        assert service.quote_provider.calls == []
         assert executor.calls == []
 
         service, _, executor, _ = make_service(100, plan_status="PLANNED")
         invalid_plan = service.evaluate()["results"][0]
         assert invalid_plan["validations"]["plan_approved"]["status"] == "FAILED"
         assert invalid_plan["validations"]["quote_valid"]["status"] == "NOT_CHECKED"
+        assert service.quote_provider.calls == []
         assert executor.calls == []
 
         service, _, executor, _ = make_service(
@@ -6276,6 +8335,427 @@ def test_paper_full_exit_sqlite():
 
         finally:
             order_repo.close()
+
+
+def test_trade_repository_ready_only_invalidation():
+    from repositories.trade_repository import TradeRepository
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "trade_invalidation.db"
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute("""
+                CREATE TABLE tradefriend_trades (
+                    id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+            connection.executemany(
+                """
+                INSERT INTO tradefriend_trades (id, status)
+                VALUES (?, ?)
+                """,
+                [
+                    (1, "READY"),
+                    (2, "ENTRY_IN_PROGRESS"),
+                    (3, "OPEN"),
+                    (4, "PARTIAL"),
+                ],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        repository = TradeRepository(db_path)
+        try:
+            assert repository.invalidate_trade(1, "Plan expired.")
+            assert not repository.invalidate_trade(1, "Plan expired.")
+            for trade_id in (2, 3, 4):
+                assert not repository.invalidate_trade(
+                    trade_id,
+                    "Must not invalidate active execution.",
+                )
+            trade = repository.fetch_by_id(1)
+            assert trade["status"] == "INVALID"
+            assert trade["invalid_reason"] == "Plan expired."
+            assert repository.fetch_by_id(2)["status"] == "ENTRY_IN_PROGRESS"
+            assert repository.fetch_by_id(3)["status"] == "OPEN"
+            assert repository.fetch_by_id(4)["status"] == "PARTIAL"
+        finally:
+            repository.close()
+
+
+def test_decision_engine_does_not_repeat_confidence_gate():
+    from unittest.mock import patch
+
+    from core.decision_engine import DecisionEngine
+    from core.trade_status import PlanStatus
+
+    class FakeTradeRepository:
+        def has_open_trade(self, symbol, include_ready=False):
+            return False
+
+        def fetch_ready_by_symbol(self, symbol):
+            return None
+
+    class FakeSizer:
+        def calculate(self, entry_price):
+            return {"qty": 4, "position_value": entry_price * 4}
+
+    class FakeRiskManager:
+        def can_take_trade(self, **kwargs):
+            return True, "allowed", kwargs["candidate_qty"]
+
+    engine = DecisionEngine.__new__(DecisionEngine)
+    engine.trade_repo = FakeTradeRepository()
+    engine.sizer = FakeSizer()
+    engine.risk_manager = FakeRiskManager()
+    plan = {
+        "id": 9,
+        "symbol": "PERSISTED-EQ",
+        "direction": "BUY",
+        "entry": 100,
+        "sl": 95,
+        "target1": 110,
+        "confidence": 1,
+        "atr": 2,
+    }
+
+    with patch("core.decision_engine.DISABLE_NEW_TRADES", False):
+        result = engine.evaluate(plan)
+
+    assert result["decision"] == PlanStatus.APPROVED
+    assert result["trade"]["confidence"] == 1
+
+
+def test_watchlist_cleanup_preview_and_confirmation():
+    from datetime import date
+
+    from core.watchlist_cleanup_service import WatchlistCleanupService
+
+    today = date(2026, 1, 20)
+    watchlist_rows = [
+        {
+            "symbol": "WATCH-OLD",
+            "status": "WATCH",
+            "scanned_on": "2026-01-16",
+            "decision_at": None,
+        },
+        {
+            "symbol": "WATCH-BOUNDARY",
+            "status": "WATCH",
+            "scanned_on": "2026-01-17",
+            "decision_at": None,
+        },
+        {
+            "symbol": "APPROVED-OLD",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-18",
+            "decision_at": "2026-01-09 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-BOUNDARY",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-18",
+            "decision_at": "2026-01-10 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-READY",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-18",
+            "decision_at": "2026-01-18 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-SL",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-18",
+            "decision_at": "2026-01-18 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-BAD-QUOTE",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-18",
+            "decision_at": "2026-01-18 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-OPEN",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-01",
+            "decision_at": "2026-01-01 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-IN-PROGRESS",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-01",
+            "decision_at": "2026-01-01 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-PARTIAL",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-01",
+            "decision_at": "2026-01-01 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-RECON",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-01",
+            "decision_at": "2026-01-01 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-PENDING",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-01",
+            "decision_at": "2026-01-01 10:00:00",
+        },
+        {
+            "symbol": "APPROVED-STALE",
+            "status": "APPROVED",
+            "scanned_on": "2026-01-18",
+            "decision_at": "2026-01-09 10:00:00",
+        },
+        {
+            "symbol": "ARCHIVED-OLD",
+            "status": "ARCHIVED",
+            "scanned_on": "2026-01-01",
+            "decision_at": None,
+        },
+    ]
+    trades = [
+        {
+            "id": 11,
+            "symbol": "APPROVED-READY",
+            "swing_plan_id": 101,
+            "status": "READY",
+            "created_on": "2026-01-09",
+        },
+        {
+            "id": 12,
+            "symbol": "APPROVED-SL",
+            "swing_plan_id": 102,
+            "status": "READY",
+            "created_on": "2026-01-18",
+        },
+        {
+            "id": 13,
+            "symbol": "APPROVED-OPEN",
+            "swing_plan_id": 103,
+            "status": "OPEN",
+            "created_on": "2026-01-01",
+        },
+        {
+            "id": 15,
+            "symbol": "APPROVED-IN-PROGRESS",
+            "swing_plan_id": 108,
+            "status": "ENTRY_IN_PROGRESS",
+            "created_on": "2026-01-01",
+        },
+        {
+            "id": 16,
+            "symbol": "APPROVED-PARTIAL",
+            "swing_plan_id": 109,
+            "status": "PARTIAL",
+            "created_on": "2026-01-01",
+        },
+        {
+            "id": 17,
+            "symbol": "APPROVED-RECON",
+            "swing_plan_id": 111,
+            "status": "INVALID",
+            "created_on": "2026-01-01",
+        },
+        {
+            "id": 14,
+            "symbol": "APPROVED-PENDING",
+            "swing_plan_id": 104,
+            "status": "READY",
+            "created_on": "2026-01-01",
+        },
+    ]
+    plans = {
+        "APPROVED-READY": {"id": 101, "sl": 90, "status": "APPROVED"},
+        "APPROVED-SL": {"id": 102, "sl": 90, "status": "APPROVED"},
+        "APPROVED-BAD-QUOTE": {"id": 105, "sl": 90, "status": "APPROVED"},
+        "APPROVED-OPEN": {"id": 103, "sl": 90, "status": "APPROVED"},
+        "APPROVED-PENDING": {"id": 104, "sl": 90, "status": "APPROVED"},
+        "APPROVED-OLD": {"id": 106, "sl": 90, "status": "APPROVED"},
+        "APPROVED-BOUNDARY": {"id": 110, "sl": 90, "status": "APPROVED"},
+        "APPROVED-STALE": {"id": 107, "sl": 90, "status": "APPROVED"},
+        "APPROVED-IN-PROGRESS": {
+            "id": 108, "sl": 90, "status": "APPROVED"
+        },
+        "APPROVED-PARTIAL": {"id": 109, "sl": 90, "status": "APPROVED"},
+        "APPROVED-RECON": {"id": 111, "sl": 90, "status": "APPROVED"},
+    }
+
+    class FakeWatchlistRepository:
+        def fetch_all(self):
+            return [dict(row) for row in watchlist_rows]
+
+        def fetch_by_symbol(self, symbol):
+            row = next(
+                (item for item in watchlist_rows if item["symbol"] == symbol),
+                None,
+            )
+            return dict(row) if row else None
+
+        def delete_if_unchanged(
+            self,
+            symbol,
+            status,
+            scanned_on,
+            decision_at,
+            decision_reason,
+        ):
+            row = next(
+                (item for item in watchlist_rows if item["symbol"] == symbol),
+                None,
+            )
+            if not row or (
+                row["status"] != status
+                or row["scanned_on"] != scanned_on
+                or row["decision_at"] != decision_at
+                or row.get("decision_reason") != decision_reason
+            ):
+                return False
+            watchlist_rows.remove(row)
+            return True
+
+    class FakeSwingPlanRepository:
+        def fetch_latest_for_symbol(self, symbol):
+            return plans.get(symbol)
+
+    class FakeTradeRepository:
+        def __init__(self):
+            self.invalidated = []
+
+        def fetch_by_symbol(self, symbol):
+            return [trade for trade in trades if trade["symbol"] == symbol]
+
+        def fetch_by_id(self, trade_id):
+            return next(
+                (trade for trade in trades if trade["id"] == trade_id),
+                None,
+            )
+
+        def invalidate_trade(self, trade_id, reason):
+            trade = self.fetch_by_id(trade_id)
+            if not trade or trade["status"] != "READY":
+                return False
+            trade["status"] = "INVALID"
+            trade["invalid_reason"] = reason
+            self.invalidated.append(trade_id)
+            return True
+
+    class FakeOrderRepository:
+        def fetch_by_trade(self, trade_id):
+            if trade_id == 14:
+                return [{"status": "PENDING", "recon_error": None}]
+            if trade_id == 16:
+                return [{"status": "CANCELLED", "recon_error": "retry"}]
+            if trade_id == 17:
+                return [{"status": "CANCELLED", "recon_error": "unresolved"}]
+            return []
+
+    class FakeStockRepository:
+        def get_active_symbol(self, symbol):
+            return {
+                "symbol": symbol,
+                "trading_symbol": f"{symbol}-EQ",
+                "token": "1",
+            }
+
+    class FakeQuoteProvider:
+        def get_ltp(self, exchange, symbol, token):
+            if symbol.startswith("APPROVED-BAD-QUOTE"):
+                return {
+                    "ltp": 80,
+                    "response_symbol": "UNRELATED-EQ",
+                }
+            if symbol.startswith("APPROVED-SL"):
+                return {"ltp": 89, "response_symbol": "APPROVED-SL"}
+            return {"ltp": 100, "response_symbol": symbol}
+
+    trade_repo = FakeTradeRepository()
+    history_records = [{"id": 1, "symbol": "KEEP-HISTORY"}]
+    capital_ledger = [{"order_id": 91, "amount": 100}]
+    order_records = [{"trade_id": 14, "status": "PENDING"}]
+    service = WatchlistCleanupService(
+        watchlist_repo=FakeWatchlistRepository(),
+        swing_plan_repo=FakeSwingPlanRepository(),
+        trade_repo=trade_repo,
+        order_repo=FakeOrderRepository(),
+        stock_repo=FakeStockRepository(),
+        quote_provider=FakeQuoteProvider(),
+        today=today,
+    )
+
+    preview = service.preview()
+    candidates = preview["candidates"]
+    candidate_symbols = {item["symbol"] for item in candidates}
+    assert candidate_symbols == {
+        "WATCH-OLD",
+        "APPROVED-OLD",
+        "APPROVED-READY",
+        "APPROVED-SL",
+        "APPROVED-STALE",
+    }
+    assert next(
+        item for item in candidates if item["symbol"] == "WATCH-OLD"
+    )["age_days"] == 4
+    ready_candidate = next(
+        item for item in candidates if item["symbol"] == "APPROVED-READY"
+    )
+    assert ready_candidate["ready_created_on"] == "2026-01-09"
+    assert "READY trade older" in ready_candidate["cleanup_reason"]
+    sl_candidate = next(
+        item for item in candidates if item["symbol"] == "APPROVED-SL"
+    )
+    assert "below planned stop loss" in sl_candidate["cleanup_reason"]
+    assert "APPROVED-BAD-QUOTE" not in candidate_symbols
+    assert "APPROVED-OPEN" not in candidate_symbols
+    assert "APPROVED-IN-PROGRESS" not in candidate_symbols
+    assert "APPROVED-PARTIAL" not in candidate_symbols
+    assert "APPROVED-PENDING" not in candidate_symbols
+    assert "APPROVED-RECON" not in candidate_symbols
+    assert "APPROVED-BOUNDARY" not in candidate_symbols
+    assert "ARCHIVED-OLD" not in candidate_symbols
+    assert "WATCH-BOUNDARY" not in candidate_symbols
+    assert trade_repo.invalidated == []
+    assert len(watchlist_rows) == 14
+
+    stale_row = next(
+        item for item in watchlist_rows
+        if item["symbol"] == "APPROVED-STALE"
+    )
+    stale_row["decision_at"] = "2026-01-20 10:00:00"
+    confirmed = service.confirm(candidates)
+    assert confirmed["deleted"] == 4
+    assert confirmed["skipped"] == 1
+    assert confirmed["errors"] == 0
+    assert trade_repo.invalidated == [11, 12]
+    assert next(trade for trade in trades if trade["id"] == 11)[
+        "status"
+    ] == "INVALID"
+    assert next(trade for trade in trades if trade["id"] == 12)[
+        "status"
+    ] == "INVALID"
+    assert next(trade for trade in trades if trade["id"] == 13)[
+        "status"
+    ] == "OPEN"
+    assert next(trade for trade in trades if trade["id"] == 14)[
+        "status"
+    ] == "READY"
+    assert any(row["symbol"] == "APPROVED-PENDING" for row in watchlist_rows)
+    assert any(row["symbol"] == "APPROVED-STALE" for row in watchlist_rows)
+    assert history_records == [{"id": 1, "symbol": "KEEP-HISTORY"}]
+    assert capital_ledger == [{"order_id": 91, "amount": 100}]
+    assert order_records == [{"trade_id": 14, "status": "PENDING"}]
+
+    repeated = service.confirm(candidates)
+    assert repeated["deleted"] == 0
+    assert trade_repo.invalidated == [11, 12]
+
 
 if __name__ == "__main__":
     main()

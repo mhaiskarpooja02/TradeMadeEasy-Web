@@ -4,8 +4,9 @@
 <section class="panel">
     <h2>Initial Scan and Decision Preparation</h2>
     <p class="note">
-        Run DailyScanner, then DecisionRunner after a completed scan. This page
-        prepares READY trades and never submits entry orders.
+        Run DailyScanner, then DecisionRunner for persisted qualified plans
+        after a fully processed COMPLETED or PARTIAL scan. This page prepares
+        READY trades and never submits entry orders.
     </p>
 
     <div class="kpis">
@@ -26,10 +27,15 @@
     <p class="note">Completed: <span id="scan-completed-at">{{ scan.completed_at or "—" }}</span></p>
 
     <div class="kpis">
-        <div class="panel"><small>Processed</small><h2 id="scan-processed">{{ scan.processed or 0 }} / {{ scan.total or 0 }}</h2></div>
+        <div class="panel"><small>Universe selected</small><h2 id="scan-universe">{{ scan.total_symbols or 0 }}</h2></div>
+        <div class="panel"><small>Scanner loop</small><h2 id="scan-processed">{{ scan.processed or 0 }} / {{ scan.total or 0 }}</h2></div>
         <div class="panel"><small>Qualified</small><h2 id="scan-qualified">{{ scan.scanned or 0 }}</h2></div>
-        <div class="panel"><small>Failed</small><h2 id="scan-failed">{{ scan.failed or 0 }}</h2></div>
-        <div class="panel"><small>Decision approved</small><h2 id="decision-approved">{{ (scan.decision_summary or {}).get("approved", 0) }}</h2></div>
+        <div class="panel"><small>Scan failures</small><h2 id="scan-failed">{{ scan.failed or 0 }}</h2></div>
+        <div class="panel"><small>Approved plans</small><h2 id="decision-approved">{{ (scan.decision_summary or {}).get("approved", 0) }}</h2></div>
+        <div class="panel"><small>Rejected plans</small><h2 id="decision-rejected">{{ (scan.decision_summary or {}).get("rejected", 0) }}</h2></div>
+        <div class="panel"><small>Held plans</small><h2 id="decision-held">{{ (scan.decision_summary or {}).get("held", 0) }}</h2></div>
+        <div class="panel"><small>READY trades created</small><h2 id="ready-trades-created">{{ (scan.decision_summary or {}).get("ready_trades_created", 0) }}</h2></div>
+        <div class="panel"><small>Decision errors</small><h2 id="decision-errors-count">{{ (scan.decision_summary or {}).get("failed", 0) }}</h2></div>
     </div>
 
     <div id="scan-errors" class="panel" {% if not scan.errors or (not scan.errors.scan and not scan.errors.decision) %}hidden{% endif %}>
@@ -40,7 +46,7 @@
 
     <h3>Qualifying scan results</h3>
     <div class="tablewrap">
-        <table>
+        <table data-table data-filter-column="-1">
             <thead>
                 <tr><th>Symbol</th><th>Confidence</th><th>Entry</th><th>Stop Loss</th><th>Target</th><th>Risk / Reward</th></tr>
             </thead>
@@ -94,7 +100,7 @@ async function startScanRequest(url) {
 }
 
 function renderScanStatus(data) {
-    setText("scan-status", data.status, "IDLE");
+    setText("scan-status", data.scan_status || data.status, "IDLE");
     setText("decision-status", data.decision_status, "NOT_STARTED");
     setText("operation-status", data.operation_status, "IDLE");
     setText("scan-message", data.message, "");
@@ -102,14 +108,22 @@ function renderScanStatus(data) {
     setText("scan-started-at", data.started_at);
     setText("scan-completed-at", data.completed_at);
     setText("scan-processed", `${data.processed || 0} / ${data.total || 0}`);
+    setText("scan-universe", data.total_symbols || 0, "0");
     setText("scan-qualified", data.scanned || 0, "0");
     setText("scan-failed", data.failed || 0, "0");
-    setText("decision-approved", (data.decision_summary || {}).approved || 0, "0");
+    const decision = data.decision_summary || {};
+    setText("decision-approved", decision.approved || 0, "0");
+    setText("decision-rejected", decision.rejected || 0, "0");
+    setText("decision-held", decision.held || 0, "0");
+    setText("ready-trades-created", decision.ready_trades_created || 0, "0");
+    setText("decision-errors-count", decision.failed || 0, "0");
 
     const active = scanRequestPending || data.operation_status === "RUNNING";
     document.getElementById("start-scan-button").disabled = active;
     document.getElementById("retry-decisions-button").disabled = active ||
-        data.scan_status !== "COMPLETED" || data.decision_status === "COMPLETED";
+        !data.decision_eligible ||
+        !["COMPLETED", "PARTIAL"].includes(data.scan_status) ||
+        data.decision_status === "COMPLETED";
 
     const errors = data.errors || {};
     setText("scan-error", errors.scan || "None");
@@ -147,7 +161,7 @@ async function refreshScanStatus() {
 }
 
 document.getElementById("retry-decisions-button").disabled =
-    {{ "true" if scan.operation_status == "RUNNING" or scan.scan_status != "COMPLETED" or scan.decision_status == "COMPLETED" else "false" }};
+    {{ "true" if scan.operation_status == "RUNNING" or not scan.decision_eligible or scan.scan_status not in ("COMPLETED", "PARTIAL") or scan.decision_status == "COMPLETED" else "false" }};
 document.getElementById("start-scan-button").disabled =
     {{ "true" if scan.operation_status == "RUNNING" else "false" }};
 setInterval(refreshScanStatus, 3000);
