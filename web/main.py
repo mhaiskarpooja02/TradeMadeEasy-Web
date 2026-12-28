@@ -616,16 +616,59 @@ async def trade_monitor_stop():
 # ---------------------------------------------------------
 
 
-
 @app.get("/active-trades", response_class=HTMLResponse)
 async def active_trades(request: Request):
-    # Fetch persisted OPEN and PARTIAL trades.
+    """
+    Display persisted OPEN and PARTIAL trades.
+
+    This route is read-only:
+    - Fetches active trades through ActiveTradeRepository.
+    - Fetches NSE quotes for display-only P&L.
+    - Reads capital settings through SettingsRepository.
+    - Does not initiate entries, exits, monitoring cycles
+      or modify persisted trade records.
+    """
+
+    # -----------------------------------------------------
+    # 1. FETCH ACTIVE TRADES
+    # -----------------------------------------------------
+
     rows = fetch_active_trade_rows()
 
-    # Fetch current NSE quotes and calculate display-only P&L.
+    # -----------------------------------------------------
+    # 2. ENRICH TRADES WITH NSE QUOTES AND P&L
+    # -----------------------------------------------------
+
     rows = enrich_active_trade_rows(rows)
 
-    # Position counts.
+    # -----------------------------------------------------
+    # 3. FETCH CAPITAL SETTINGS THROUGH REPOSITORY
+    # -----------------------------------------------------
+
+    settings_repo = SettingsRepository()
+
+    try:
+        settings = settings_repo.get_settings() or {}
+    finally:
+        settings_repo.close()
+
+    max_swing_capital = float(
+        settings.get("max_swing_capital") or 0
+    )
+
+    available_capital = float(
+        settings.get("available_swing_capital") or 0
+    )
+
+    used_capital = round(
+        max_swing_capital - available_capital,
+        2,
+    )
+
+    # -----------------------------------------------------
+    # 4. POSITION COUNTS
+    # -----------------------------------------------------
+
     open_count = sum(
         str(row.get("status") or "").strip().upper() == "OPEN"
         for row in rows
@@ -636,7 +679,10 @@ async def active_trades(request: Request):
         for row in rows
     )
 
-    # Consolidated realised P&L.
+    # -----------------------------------------------------
+    # 5. CONSOLIDATED REALISED P&L
+    # -----------------------------------------------------
+
     total_realized_pnl = round(
         sum(
             float(row.get("realized_pnl") or 0)
@@ -645,7 +691,10 @@ async def active_trades(request: Request):
         2,
     )
 
-    # Include only positions with valid NSE quotes.
+    # -----------------------------------------------------
+    # 6. CONSOLIDATED UNREALISED P&L
+    # -----------------------------------------------------
+
     quoted_rows = [
         row
         for row in rows
@@ -662,14 +711,26 @@ async def active_trades(request: Request):
         2,
     )
 
-    # Avoid showing an incomplete consolidated net P&L.
+    # -----------------------------------------------------
+    # 7. CONSOLIDATED NET P&L
+    # -----------------------------------------------------
+
+    # Do not display an incomplete consolidated value
+    # when any active position has an unavailable quote.
+
     total_net_pnl = (
-        round(total_realized_pnl + total_unrealized_pnl, 2)
+        round(
+            total_realized_pnl + total_unrealized_pnl,
+            2,
+        )
         if unavailable_quotes == 0
         else None
     )
 
-    # Running Trades table columns.
+    # -----------------------------------------------------
+    # 8. RUNNING TRADES TABLE COLUMNS
+    # -----------------------------------------------------
+
     columns = [
         "id",
         "symbol",
@@ -688,7 +749,10 @@ async def active_trades(request: Request):
         "created_on",
     ]
 
-    # Monitoring status is informational only.
+    # -----------------------------------------------------
+    # 9. MONITORING STATUS
+    # -----------------------------------------------------
+
     monitor = monitor_controller.status()
 
     monitor_status = (
@@ -696,6 +760,10 @@ async def active_trades(request: Request):
         if isinstance(monitor, dict)
         else "UNKNOWN"
     )
+
+    # -----------------------------------------------------
+    # 10. RENDER ACTIVE TRADES PAGE
+    # -----------------------------------------------------
 
     return render(
         request,
@@ -708,10 +776,13 @@ async def active_trades(request: Request):
         open_count=open_count,
         partial_count=partial_count,
         monitor_status=monitor_status,
+        available_capital=available_capital,
+        used_capital=used_capital,
         total_realized_pnl=total_realized_pnl,
         total_unrealized_pnl=total_unrealized_pnl,
         total_net_pnl=total_net_pnl,
         unavailable_quotes=unavailable_quotes,
+        money=money,
     )
 
 # ---------------------------------------------------------

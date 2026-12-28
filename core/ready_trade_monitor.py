@@ -2,6 +2,7 @@ import logging
 import math
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+from utils.trading_time import current_market_time, is_market_open
 
 import config.trading_config as trading_config
 
@@ -365,6 +366,7 @@ class ReadyTradeMonitor:
         today,
         *,
         allow_new_entry=True,
+        market_open=True,
         plan_error=None,
     ):
         trade_id = trade.get("id")
@@ -403,7 +405,16 @@ class ReadyTradeMonitor:
         )
         if recovery is not None:
             return recovery
-
+        if not market_open:
+            return {
+                "status": "WAITING",
+                "trade_id": trade_id,
+                "symbol": symbol,
+                "reason": (
+                    "Market is closed. New PAPER entries are allowed "
+                    "only during 09:15–15:30 IST on trading days."
+                ),
+            }
         if not allow_new_entry:
             return {
                 "status": "WAITING",
@@ -634,6 +645,7 @@ class ReadyTradeMonitor:
                 "reason": str(exc),
             }
 
+
     def run_cycle(self):
         if not trading_config.PAPER_TRADE:
             return {
@@ -643,7 +655,10 @@ class ReadyTradeMonitor:
                 "results": [],
             }
 
-        today = datetime.now(self.IST).date()
+        now = current_market_time()
+        today = now.date()
+        market_open = is_market_open(now)
+
         ready_trades = [
             self._as_dict(trade)
             for trade in self.trade_repo.fetch_ready_trades()
@@ -663,8 +678,12 @@ class ReadyTradeMonitor:
         ]
 
         results = []
+
+        # Existing entry-order recovery remains available outside
+        # market hours. Do not move the market-hours guard above this.
         for trade in in_progress:
             trade_id = trade.get("id")
+
             try:
                 entry_orders = self._entry_orders(trade_id)
                 recovery = self._recover_existing_entry_order(
@@ -676,6 +695,7 @@ class ReadyTradeMonitor:
                     "trade_id": trade_id,
                     "reason": "Entry remains in progress.",
                 })
+
             except Exception as exc:
                 logger.exception(
                     "ENTRY_IN_PROGRESS recovery failed for trade %s.",
@@ -688,30 +708,41 @@ class ReadyTradeMonitor:
                 })
 
         try:
-            valid_plan_ids = self.swing_plan_repo.get_valid_approved_plan_ids(
-                today.isoformat()
+            valid_plan_ids = (
+                self.swing_plan_repo.get_valid_approved_plan_ids(
+                    today.isoformat()
+                )
             )
             valid_plan_ids = {
                 str(plan_id) for plan_id in (valid_plan_ids or ())
             }
             plan_error = None
+
         except Exception as exc:
             logger.exception("Could not retrieve currently valid plans.")
             valid_plan_ids = set()
             plan_error = str(exc)
 
         latest_ready_by_symbol = {}
+
         for trade in ready_trades:
             if not isinstance(trade, dict):
                 continue
-            symbol = str(trade.get("symbol") or "").strip().upper()
+
+            symbol = str(
+                trade.get("symbol") or ""
+            ).strip().upper()
+
             if not symbol:
                 continue
+
             try:
                 trade_id = int(trade.get("id"))
             except (TypeError, ValueError, OverflowError):
                 continue
+
             previous = latest_ready_by_symbol.get(symbol)
+
             if (
                 previous is None
                 or trade_id > int(previous.get("id"))
@@ -726,14 +757,21 @@ class ReadyTradeMonitor:
                 })
                 continue
 
-            symbol = str(trade.get("symbol") or "").strip().upper()
-            is_latest_ready = latest_ready_by_symbol.get(symbol) is trade
+            symbol = str(
+                trade.get("symbol") or ""
+            ).strip().upper()
+
+            is_latest_ready = (
+                latest_ready_by_symbol.get(symbol) is trade
+            )
+
             results.append(
                 self._process_ready_trade(
                     trade,
                     valid_plan_ids,
                     today,
                     allow_new_entry=is_latest_ready,
+                    market_open=market_open,
                     plan_error=plan_error,
                 )
             )
@@ -746,6 +784,7 @@ class ReadyTradeMonitor:
             }
             for result in results
         )
+
         return {
             "status": "PARTIAL" if errors else "COMPLETED",
             "processed": len(results),
