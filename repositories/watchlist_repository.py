@@ -79,15 +79,53 @@ class WatchlistRepository:
                     )
                     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'WATCH')
                     ON CONFLICT(symbol) DO UPDATE SET
-                        strategy = excluded.strategy,
-                        bias = excluded.bias,
-                        score = excluded.score,
-                        scanned_on = CURRENT_TIMESTAMP,
+                        strategy = CASE
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 = 'ARCHIVED'
+                            THEN tradefriend_watchlist.strategy
+                            ELSE excluded.strategy
+                        END,
+                        bias = CASE
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 = 'ARCHIVED'
+                            THEN tradefriend_watchlist.bias
+                            ELSE excluded.bias
+                        END,
+                        score = CASE
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 = 'ARCHIVED'
+                            THEN tradefriend_watchlist.score
+                            ELSE excluded.score
+                        END,
+                        scanned_on = CASE
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 = 'ARCHIVED'
+                            THEN tradefriend_watchlist.scanned_on
+                            ELSE CURRENT_TIMESTAMP
+                        END,
                         status = CASE
                             WHEN UPPER(tradefriend_watchlist.status)
                                  IN ('APPROVED', 'ARCHIVED')
                             THEN tradefriend_watchlist.status
                             ELSE 'WATCH'
+                        END,
+                        decision_reason = CASE
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 = 'ARCHIVED'
+                            THEN tradefriend_watchlist.decision_reason
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 IN ('REJECTED', 'EXPIRED')
+                            THEN NULL
+                            ELSE tradefriend_watchlist.decision_reason
+                        END,
+                        decision_at = CASE
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 = 'ARCHIVED'
+                            THEN tradefriend_watchlist.decision_at
+                            WHEN UPPER(tradefriend_watchlist.status)
+                                 IN ('REJECTED', 'EXPIRED')
+                            THEN NULL
+                            ELSE tradefriend_watchlist.decision_at
                         END
                     """,
                     (symbol, strategy, bias, score),

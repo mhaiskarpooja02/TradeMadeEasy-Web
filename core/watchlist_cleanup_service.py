@@ -105,9 +105,22 @@ class WatchlistCleanupService:
                 if order.get("recon_error"):
                     return True
                 if status in self.TERMINAL_ORDER_STATUSES:
+                    leg_type = str(
+                        order.get("leg_type") or ""
+                    ).strip().upper()
+                    if (
+                        leg_type == "ENTRY"
+                        and trade_status in {"READY", "INVALID"}
+                    ):
+                        try:
+                            filled_qty = int(order.get("filled_qty") or 0)
+                        except (TypeError, ValueError, OverflowError):
+                            return True
+                        if filled_qty > 0:
+                            return True
                     continue
                 if status in self.FILLED_ORDER_STATUSES:
-                    if trade_status == "READY":
+                    if trade_status in {"READY", "INVALID"}:
                         return True
                     continue
                 return True

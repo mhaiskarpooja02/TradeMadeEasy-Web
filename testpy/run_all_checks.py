@@ -2366,6 +2366,10 @@ def main():
     check("Angel One symbol resolver", test_symbol_resolver)
     check("Swing plan repository", test_swing_plan_repository)
     check(
+        "Expired plan Watchlist synchronization",
+        test_expired_plan_watchlist_synchronization,
+    )
+    check(
         "Watchlist archive status preservation",
         test_watchlist_archive_status_preservation,
     )
@@ -2380,6 +2384,10 @@ def main():
     check(
         "Guarded Watchlist cleanup preview and confirmation",
         test_watchlist_cleanup_preview_and_confirmation,
+    )
+    check(
+        "Cleanup protects unreconciled entry fills",
+        test_watchlist_cleanup_protects_unreconciled_entry_fill,
     )
     check("Daily scanner integration", test_daily_scanner_batch)
     check(
@@ -2964,6 +2972,235 @@ def test_swing_plan_repository():
             print("Active plan fetching: OK")
             print("Atomic decision and Watchlist transition: OK")
 
+        finally:
+            repo.close()
+
+
+def test_expired_plan_watchlist_synchronization():
+    import sqlite3
+    import tempfile
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    from repositories.swing_plan_repository import SwingPlanRepository
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "expiry_sync.db"
+        connection = sqlite3.connect(db_path)
+        connection.execute("""
+            CREATE TABLE swing_trade_plans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                strategy TEXT,
+                direction TEXT DEFAULT 'BUY',
+                order_type TEXT DEFAULT 'MARKET',
+                trade_type TEXT DEFAULT 'SWING',
+                carry_forward INTEGER DEFAULT 1,
+                product_type TEXT DEFAULT 'CNC',
+                entry REAL,
+                sl REAL,
+                target1 REAL,
+                rr REAL,
+                status TEXT DEFAULT 'PLANNED',
+                expiry_date TEXT,
+                created_on TEXT DEFAULT CURRENT_TIMESTAMP,
+                triggered_on TEXT
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE tradefriend_watchlist (
+                symbol TEXT PRIMARY KEY,
+                strategy TEXT,
+                bias TEXT,
+                score INTEGER DEFAULT 0,
+                scanned_on TEXT,
+                status TEXT DEFAULT 'WATCH'
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE tradefriend_trades (
+                id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL
+            )
+        """)
+        connection.executemany(
+            "INSERT INTO tradefriend_trades (id, status) VALUES (?, ?)",
+            [(1, "READY"), (2, "OPEN"), (3, "PARTIAL")],
+        )
+        connection.commit()
+        connection.close()
+
+        repo = SwingPlanRepository(db_path)
+        try:
+            today = date.today().isoformat()
+            yesterday = (date.today() - timedelta(days=1)).isoformat()
+            tomorrow = (date.today() + timedelta(days=1)).isoformat()
+            old_decision_at = "2000-01-01 00:00:00"
+
+            def add_watchlist(symbol, status, reason):
+                repo.connection.execute(
+                    """
+                    INSERT INTO tradefriend_watchlist (
+                        symbol, status, decision_reason, decision_at
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (symbol, status, reason, old_decision_at),
+                )
+
+            def add_plan(symbol, status, expiry_date):
+                cursor = repo.connection.execute(
+                    """
+                    INSERT INTO swing_trade_plans (
+                        symbol, status, expiry_date
+                    )
+                    VALUES (?, ?, ?)
+                    """,
+                    (symbol, status, expiry_date),
+                )
+                return cursor.lastrowid
+
+            add_watchlist("NEW-EXPIRED", "APPROVED", "Prior approval")
+            newly_expired_id = add_plan(
+                "NEW-EXPIRED", "APPROVED", yesterday
+            )
+
+            add_watchlist("REPAIR-EXPIRED", "APPROVED", "Stale approval")
+            already_expired_id = add_plan(
+                "REPAIR-EXPIRED", "EXPIRED", yesterday
+            )
+
+            add_watchlist("ARCHIVED-EQ", "ARCHIVED", "Archive reason")
+            archived_plan_id = add_plan(
+                "ARCHIVED-EQ", "APPROVED", yesterday
+            )
+
+            add_watchlist("NEWER-APPROVAL", "APPROVED", "Current approval")
+            older_expired_id = add_plan(
+                "NEWER-APPROVAL", "EXPIRED", yesterday
+            )
+            add_plan("NEWER-APPROVAL", "APPROVED", tomorrow)
+
+            add_watchlist("NEWER-DECISION", "WATCH", "Newer HOLD decision")
+            newer_decision_plan_id = add_plan(
+                "NEWER-DECISION", "EXPIRED", yesterday
+            )
+
+            add_watchlist("BOUNDARY-EQ", "APPROVED", "Boundary approval")
+            boundary_plan_id = add_plan(
+                "BOUNDARY-EQ", "APPROVED", today
+            )
+
+            add_watchlist("OUT-OF-SCOPE", "APPROVED", "Unrelated approval")
+            out_of_scope_plan_id = add_plan(
+                "OUT-OF-SCOPE", "APPROVED", yesterday
+            )
+            repo.connection.commit()
+
+            scoped_plan_ids = [
+                newly_expired_id,
+                already_expired_id,
+                archived_plan_id,
+                older_expired_id,
+                newer_decision_plan_id,
+                boundary_plan_id,
+            ]
+            assert repo.expire_old_plans(
+                today,
+                plan_ids=scoped_plan_ids,
+            ) == 2
+
+            def fetch_plan_status(plan_id):
+                row = repo.connection.execute(
+                    "SELECT status FROM swing_trade_plans WHERE id = ?",
+                    (plan_id,),
+                ).fetchone()
+                return row["status"]
+
+            def fetch_watchlist(symbol):
+                row = repo.connection.execute(
+                    """
+                    SELECT status, decision_reason, decision_at
+                    FROM tradefriend_watchlist
+                    WHERE symbol = ?
+                    """,
+                    (symbol,),
+                ).fetchone()
+                return dict(row)
+
+            assert fetch_plan_status(newly_expired_id) == "EXPIRED"
+            newly_expired = fetch_watchlist("NEW-EXPIRED")
+            assert newly_expired["status"] == "WATCH"
+            assert newly_expired["decision_reason"] == (
+                f"Swing plan expired on {yesterday}."
+            )
+            assert newly_expired["decision_at"]
+            assert newly_expired["decision_at"] != old_decision_at
+
+            assert fetch_plan_status(already_expired_id) == "EXPIRED"
+            repaired = fetch_watchlist("REPAIR-EXPIRED")
+            assert repaired["status"] == "WATCH"
+            assert repaired["decision_reason"] == (
+                f"Swing plan expired on {yesterday}."
+            )
+            assert repaired["decision_at"]
+            assert repaired["decision_at"] != old_decision_at
+
+            archived = fetch_watchlist("ARCHIVED-EQ")
+            assert fetch_plan_status(archived_plan_id) == "EXPIRED"
+            assert archived == {
+                "status": "ARCHIVED",
+                "decision_reason": "Archive reason",
+                "decision_at": old_decision_at,
+            }
+
+            current_approval = fetch_watchlist("NEWER-APPROVAL")
+            assert fetch_plan_status(older_expired_id) == "EXPIRED"
+            assert current_approval == {
+                "status": "APPROVED",
+                "decision_reason": "Current approval",
+                "decision_at": old_decision_at,
+            }
+
+            newer_decision = fetch_watchlist("NEWER-DECISION")
+            assert newer_decision == {
+                "status": "WATCH",
+                "decision_reason": "Newer HOLD decision",
+                "decision_at": old_decision_at,
+            }
+
+            assert fetch_plan_status(boundary_plan_id) == "APPROVED"
+            assert fetch_watchlist("BOUNDARY-EQ")["status"] == "APPROVED"
+            assert fetch_plan_status(out_of_scope_plan_id) == "APPROVED"
+            assert fetch_watchlist("OUT-OF-SCOPE")["status"] == "APPROVED"
+
+            trade_statuses = repo.connection.execute(
+                "SELECT id, status FROM tradefriend_trades ORDER BY id"
+            ).fetchall()
+            assert [(row["id"], row["status"]) for row in trade_statuses] == [
+                (1, "READY"),
+                (2, "OPEN"),
+                (3, "PARTIAL"),
+            ]
+
+            first_new_decision_at = newly_expired["decision_at"]
+            first_repair_decision_at = repaired["decision_at"]
+            assert repo.expire_old_plans(
+                today,
+                plan_ids=scoped_plan_ids,
+            ) == 0
+            assert fetch_watchlist("NEW-EXPIRED")["decision_at"] == (
+                first_new_decision_at
+            )
+            assert fetch_watchlist("REPAIR-EXPIRED")["decision_at"] == (
+                first_repair_decision_at
+            )
+            assert fetch_watchlist("ARCHIVED-EQ") == archived
+
+            print("Expired plan Watchlist synchronization: OK")
+            print("Expired plan repair and idempotency: OK")
+            print("Archived/newer decision protection: OK")
+            print("Expiry boundary/scope and trade non-interference: OK")
         finally:
             repo.close()
 
@@ -8755,6 +8992,77 @@ def test_watchlist_cleanup_preview_and_confirmation():
     repeated = service.confirm(candidates)
     assert repeated["deleted"] == 0
     assert trade_repo.invalidated == [11, 12]
+
+
+def test_watchlist_cleanup_protects_unreconciled_entry_fill():
+    from datetime import date
+
+    from core.watchlist_cleanup_service import WatchlistCleanupService
+
+    watchlist_row = {
+        "symbol": "PARTIAL-ENTRY",
+        "status": "APPROVED",
+        "scanned_on": "2026-01-01",
+        "decision_at": "2026-01-01 10:00:00",
+        "decision_reason": "READY trade created",
+    }
+    trade = {
+        "id": 21,
+        "symbol": "PARTIAL-ENTRY",
+        "swing_plan_id": 201,
+        "status": "READY",
+        "created_on": "2026-01-01",
+    }
+
+    class FakeWatchlistRepository:
+        def fetch_all(self):
+            return [dict(watchlist_row)]
+
+    class FakeSwingPlanRepository:
+        def fetch_latest_for_symbol(self, symbol):
+            return {"id": 201, "sl": 90, "status": "APPROVED"}
+
+    class FakeTradeRepository:
+        def fetch_by_symbol(self, symbol):
+            return [dict(trade)]
+
+    class FakeOrderRepository:
+        def fetch_by_trade(self, trade_id):
+            return [{
+                "leg_type": "ENTRY",
+                "status": "CANCELLED",
+                "filled_qty": 2,
+                "recon_error": None,
+            }]
+
+    class FakeStockRepository:
+        def get_active_symbol(self, symbol):
+            return {
+                "symbol": symbol,
+                "trading_symbol": f"{symbol}-EQ",
+                "token": "1",
+            }
+
+    class FakeQuoteProvider:
+        def get_ltp(self, exchange, symbol, token):
+            return {"ltp": 100, "response_symbol": symbol}
+
+    service = WatchlistCleanupService(
+        watchlist_repo=FakeWatchlistRepository(),
+        swing_plan_repo=FakeSwingPlanRepository(),
+        trade_repo=FakeTradeRepository(),
+        order_repo=FakeOrderRepository(),
+        stock_repo=FakeStockRepository(),
+        quote_provider=FakeQuoteProvider(),
+        today=date(2026, 1, 20),
+    )
+
+    preview = service.preview()
+    assert preview["candidates"] == []
+    assert preview["skipped"] == [{
+        "symbol": "PARTIAL-ENTRY",
+        "reason": "A pending or unresolved order exists.",
+    }]
 
 
 if __name__ == "__main__":
