@@ -1,0 +1,210 @@
+
+{% extends "base.html" %}
+
+{% block content %}
+
+<!-- POSITION OVERVIEW -->
+
+<section class="kpis">
+
+    <div class="panel">
+        <small>Open Positions</small>
+        <h2>{{ open_count }}</h2>
+    </div>
+
+    <div class="panel">
+        <small>Partial Positions</small>
+        <h2>{{ partial_count }}</h2>
+    </div>
+
+    <div class="panel">
+        <small>Total Active Positions</small>
+        <h2>{{ rows|length }}</h2>
+    </div>
+
+    <div class="panel">
+        <small>Monitoring</small>
+        <h2>
+            <span class="status-badge status-neutral">
+                {{ monitor_status }}
+            </span>
+        </h2>
+    </div>
+
+</section>
+
+
+<!-- CONSOLIDATED P&L SUMMARY -->
+
+<section class="panel">
+
+    <h2>Consolidated P&amp;L Summary</h2>
+
+    <p class="note">
+        Combined realised and unrealised profit or loss
+        across all active positions.
+    </p>
+
+    <section class="kpis">
+
+        <div class="panel">
+            <small>Total Realised P&amp;L</small>
+
+            <h2 style="
+                color: {% if total_realized_pnl > 0 %}#16a34a{% elif total_realized_pnl < 0 %}#dc2626{% else %}#64748b{% endif %};
+            ">
+                ₹{{ "%.2f"|format(total_realized_pnl|float) }}
+            </h2>
+        </div>
+
+        <div class="panel">
+            <small>Total Unrealised P&amp;L</small>
+
+            <h2 style="
+                color: {% if total_unrealized_pnl > 0 %}#16a34a{% elif total_unrealized_pnl < 0 %}#dc2626{% else %}#64748b{% endif %};
+            ">
+                ₹{{ "%.2f"|format(total_unrealized_pnl|float) }}
+            </h2>
+        </div>
+
+        <div class="panel">
+            <small>Consolidated Net P&amp;L</small>
+
+            {% if total_net_pnl is not none %}
+                <h2 style="
+                    color: {% if total_net_pnl > 0 %}#16a34a{% elif total_net_pnl < 0 %}#dc2626{% else %}#64748b{% endif %};
+                ">
+                    ₹{{ "%.2f"|format(total_net_pnl|float) }}
+                </h2>
+            {% else %}
+                <h2 style="color: #64748b;">
+                    N/A
+                </h2>
+            {% endif %}
+        </div>
+
+        <div class="panel">
+            <small>Quotes Unavailable</small>
+            <h2>{{ unavailable_quotes }}</h2>
+        </div>
+
+    </section>
+
+    {% if unavailable_quotes > 0 %}
+        <p class="note">
+            Consolidated Net P&amp;L is unavailable because
+            {{ unavailable_quotes }} active position(s)
+            do not have a valid NSE quote.
+        </p>
+    {% endif %}
+
+</section>
+
+
+<!-- RUNNING TRADES -->
+
+<section class="panel">
+
+    <h2>Running Trades</h2>
+
+    <p class="note">
+        Displays persisted OPEN and PARTIAL positions.
+        LTP is fetched from NSE for display only.
+        This page does not initiate entries or exits
+        or modify trade records.
+    </p>
+
+    <div class="tablewrap">
+
+        <table class="data-table"
+               data-table
+               data-page-size="25"
+               data-filter-column="13">
+
+            <thead>
+                <tr>
+                    {% for column in columns %}
+                        <th>{{ column.replace('_', ' ')|title }}</th>
+                    {% endfor %}
+                </tr>
+            </thead>
+
+            <tbody>
+
+                {% for row in rows %}
+                    <tr>
+
+                        {% for column in columns %}
+                            <td>
+
+                                {% if column == "status" %}
+
+                                    <span class="status-badge
+                                        {% if row[column] == 'OPEN' %}
+                                            status-success
+                                        {% elif row[column] == 'PARTIAL' %}
+                                            status-warning
+                                        {% else %}
+                                            status-neutral
+                                        {% endif %}">
+                                        {{ row[column] }}
+                                    </span>
+
+                                {% elif column in [
+                                    "entry", "ltp", "sl",
+                                    "trailing_sl", "target"
+                                ] %}
+
+                                    {% if row.get(column) is not none %}
+                                        ₹{{ "%.2f"|format(row[column]|float) }}
+                                    {% else %}
+                                        <span class="status-neutral">N/A</span>
+                                    {% endif %}
+
+                                {% elif column in [
+                                    "unrealized_pnl",
+                                    "realized_pnl",
+                                    "total_pnl"
+                                ] %}
+
+                                    {% set value = row.get(column) %}
+
+                                    {% if value is none %}
+                                        <span style="color: #64748b;">N/A</span>
+                                    {% else %}
+                                        <span style="
+                                            font-weight: 600;
+                                            color: {% if value > 0 %}#16a34a{% elif value < 0 %}#dc2626{% else %}#64748b{% endif %};
+                                        ">
+                                            ₹{{ "%.2f"|format(value|float) }}
+                                        </span>
+                                    {% endif %}
+
+                                {% else %}
+
+                                    {{ row.get(column, '') if row.get(column) is not none else '' }}
+
+                                {% endif %}
+
+                            </td>
+                        {% endfor %}
+
+                    </tr>
+
+                {% else %}
+                    <tr>
+                        <td colspan="{{ columns|length }}" class="empty">
+                            No active trades found.
+                        </td>
+                    </tr>
+                {% endfor %}
+
+            </tbody>
+
+        </table>
+
+    </div>
+
+</section>
+
+{% endblock %}

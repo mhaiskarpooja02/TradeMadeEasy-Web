@@ -1085,6 +1085,7 @@ class WatchlistEntryService:
             execution = self.entry_executor.execute(
                 trade_id,
                 paper_fill_price=ltp,
+                paper_only=True,
             )
         except Exception as exc:
             result["unexpected_exception"] = True
@@ -1173,7 +1174,7 @@ class WatchlistEntryService:
                 for item in watchlist
             ]
 
-            # Evaluate every Watchlist record except archived records.
+            terminal_statuses = {"ARCHIVED", "REJECTED", "EXPIRED"}
             archived_count = sum(
                 1 for item in watchlist
                 if (
@@ -1182,13 +1183,21 @@ class WatchlistEntryService:
                     == "ARCHIVED"
                 )
             )
+            inactive_decision_count = sum(
+                1 for item in watchlist
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("status") or "").strip().upper()
+                    in {"REJECTED", "EXPIRED"}
+                )
+            )
             watchlist = [
                 item
                 for item in watchlist
                 if (
                     not isinstance(item, dict)
                     or str(item.get("status") or "").strip().upper()
-                    != "ARCHIVED"
+                    not in terminal_statuses
                 )
             ]
 
@@ -1385,6 +1394,9 @@ class WatchlistEntryService:
                     )
                 ),
                 "archived_records_excluded": archived_count,
+                "inactive_decision_records_excluded": (
+                    inactive_decision_count
+                ),
             }
             logger.info(
                 "WATCHLIST_ENTRY evaluation_summary "
@@ -1396,7 +1408,8 @@ class WatchlistEntryService:
                 "quote_retrieval_failed=%s quote_validation_passed=%s "
                 "quote_validation_failed=%s entry_range_matched=%s "
                 "entry_range_mismatched=%s early_exits=%s "
-                "archived_records_excluded=%s",
+                "archived_records_excluded=%s "
+                "inactive_decision_records_excluded=%s",
                 summary["total"],
                 summary["fully_evaluated"],
                 summary["executed"],
@@ -1417,6 +1430,7 @@ class WatchlistEntryService:
                 summary["entry_range_mismatched"],
                 summary["early_exits"],
                 summary["archived_records_excluded"],
+                summary["inactive_decision_records_excluded"],
             )
 
             internal_result_fields = (
@@ -1435,9 +1449,21 @@ class WatchlistEntryService:
                 for field in internal_result_fields:
                     item.pop(field, None)
 
+            success = (
+                summary["errors"] == 0
+                and summary["pending_reconciliation"] == 0
+            )
+            message = (
+                "Watchlist entry evaluation completed."
+                if success
+                else (
+                    "Watchlist entry evaluation completed with errors "
+                    "or pending reconciliation."
+                )
+            )
             return {
-                "success": True,
-                "message": "Watchlist entry evaluation completed.",
+                "success": success,
+                "message": message,
                 "evaluated_at": datetime.now(self.IST).isoformat(),
                 "summary": summary,
                 "results": results,

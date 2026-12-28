@@ -236,6 +236,15 @@ class DecisionRunner:
             )
         return trade
 
+    def select_candidate_plan_ids(self):
+        plans = self.swing_plan_repo.fetch_decision_plans()
+        plan_ids = [int(plan["id"]) for plan in plans]
+        if len(set(plan_ids)) != len(plan_ids):
+            raise RuntimeError(
+                "Persisted decision candidates contain duplicate plan IDs."
+            )
+        return plan_ids
+
     def run(self, plan_ids=None):
         today = date.today().isoformat()
         counts = {
@@ -243,6 +252,7 @@ class DecisionRunner:
             "approved": 0,
             "held": 0,
             "rejected": 0,
+            "expired": 0,
             "failed": 0,
             "skipped": 0,
             "ready_trades_created": 0,
@@ -258,11 +268,14 @@ class DecisionRunner:
 
         try:
             if plan_ids is None:
-                self.swing_plan_repo.expire_old_plans(today)
-                plans = self.swing_plan_repo.fetch_active_plans()
+                normalized_plan_ids = self.select_candidate_plan_ids()
             else:
                 normalized_plan_ids = []
                 for plan_id in plan_ids:
+                    if isinstance(plan_id, bool):
+                        raise ValueError(
+                            "Decision plan IDs must be positive integers."
+                        )
                     try:
                         normalized_plan_id = int(plan_id)
                     except (TypeError, ValueError, OverflowError) as exc:
@@ -278,36 +291,42 @@ class DecisionRunner:
                 if len(set(normalized_plan_ids)) != len(normalized_plan_ids):
                     raise ValueError("Decision plan IDs must be unique.")
 
-                plans = self.swing_plan_repo.fetch_by_ids(
-                    normalized_plan_ids
-                )
-                if len(plans) != len(normalized_plan_ids):
-                    found_ids = {int(plan["id"]) for plan in plans}
-                    missing_ids = [
-                        plan_id for plan_id in normalized_plan_ids
-                        if plan_id not in found_ids
-                    ]
-                    raise RuntimeError(
-                        "Persisted qualified swing plans could not be "
-                        f"retrieved: {missing_ids}"
-                    )
-
-                eligible_expiry_ids = [
-                    plan["id"] for plan in plans
-                    if str(
-                        plan.get("watchlist_status") or ""
-                    ).strip().upper() != "ARCHIVED"
+            plans = self.swing_plan_repo.fetch_decision_plans(
+                normalized_plan_ids
+            )
+            if len(plans) != len(normalized_plan_ids):
+                found_ids = {int(plan["id"]) for plan in plans}
+                missing_ids = [
+                    plan_id for plan_id in normalized_plan_ids
+                    if plan_id not in found_ids
                 ]
+                raise RuntimeError(
+                    "Persisted decision plans could not be retrieved: "
+                    f"{missing_ids}"
+                )
+
+            eligible_expiry_ids = [
+                int(plan["id"])
+                for plan in plans
+                if str(plan.get("status") or "").strip().upper()
+                in {"PLANNED", "HOLD"}
+                and str(
+                    plan.get("watchlist_status") or ""
+                ).strip().upper() == "WATCH"
+                and int(plan.get("watchlist_match_count") or 0) == 1
+                and not bool(plan.get("watchlist_protected"))
+            ]
+            if eligible_expiry_ids:
                 self.swing_plan_repo.expire_old_plans(
                     today,
                     plan_ids=eligible_expiry_ids,
                 )
-                plans = self.swing_plan_repo.fetch_by_ids(
+                plans = self.swing_plan_repo.fetch_decision_plans(
                     normalized_plan_ids
                 )
 
             if not plans:
-                logger.info("No PLANNED or HOLD plans found")
+                logger.info("No persisted decision candidates found")
                 self._generate_reports(today)
                 return {
                     "status": "COMPLETED",
@@ -327,21 +346,52 @@ class DecisionRunner:
                 plan_status = str(
                     plan.get("status") or ""
                 ).strip().upper()
+                watchlist_protected = bool(
+                    plan.get("watchlist_protected")
+                )
 
-                if watchlist_status == "ARCHIVED":
+                if watchlist_protected or watchlist_status in {
+                    "APPROVED", "ARCHIVED"
+                }:
                     counts["skipped"] += 1
                     results.append({
                         "plan_id": plan_id,
                         "symbol": symbol,
                         "decision": "SKIPPED",
                         "status": "SKIPPED",
-                        "reason": "Archived Watchlist records are not processed.",
+                        "reason": (
+                            "Approved or archived Watchlist records are not "
+                            "processed."
+                        ),
                     })
                     continue
 
-                if not watchlist_status:
+                if plan_status in {"APPROVED", "REJECTED"}:
+                    counts["skipped"] += 1
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "SKIPPED",
+                        "status": "SKIPPED",
+                        "reason": (
+                            f"Existing {plan_status} decision was preserved."
+                        ),
+                    })
+                    continue
+
+                try:
+                    watchlist_match_count = int(
+                        plan.get("watchlist_match_count") or 0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    watchlist_match_count = 0
+                if watchlist_match_count != 1:
                     counts["failed"] += 1
-                    reason = "No associated Watchlist record was found."
+                    reason = (
+                        "No associated Watchlist record was found."
+                        if watchlist_match_count == 0
+                        else "Multiple associated Watchlist records were found."
+                    )
                     errors.append({
                         "plan_id": plan_id,
                         "symbol": symbol,
@@ -356,24 +406,60 @@ class DecisionRunner:
                     })
                     continue
 
-                if plan_status in {"APPROVED", "TRIGGERED"}:
+                if plan_status == "EXPIRED":
+                    counts["expired"] += 1
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "EXPIRED",
+                        "status": "EXPIRED",
+                        "reason": (
+                            plan.get("watchlist_decision_reason")
+                            or "Swing plan has expired."
+                        ),
+                    })
+                    continue
+
+                if not watchlist_status:
+                    counts["failed"] += 1
+                    reason = "Associated Watchlist status is missing."
+                    errors.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "error": reason,
+                    })
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "FAILED",
+                        "status": "FAILED",
+                        "reason": reason,
+                    })
+                    continue
+
+                if watchlist_status != "WATCH":
+                    counts["failed"] += 1
+                    reason = (
+                        "Watchlist status is not eligible for decision "
+                        f"processing: {watchlist_status}."
+                    )
+                    errors.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "error": reason,
+                    })
+                    results.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "decision": "FAILED",
+                        "status": "FAILED",
+                        "reason": reason,
+                    })
+                    continue
+
+                if plan_status == "TRIGGERED":
                     try:
                         trade = self._linked_trade_for_plan(plan)
-                        if plan_status == "APPROVED":
-                            transitioned = (
-                                self.swing_plan_repo
-                                .mark_decision_and_watchlist(
-                                    plan_id,
-                                    symbol,
-                                    PlanStatus.APPROVED,
-                                    "Existing approved trade was retained.",
-                                )
-                            )
-                            if not transitioned:
-                                raise RuntimeError(
-                                    "Approved plan could not be synchronized "
-                                    "with its Watchlist record."
-                                )
                         counts["approved"] += 1
                         results.append({
                             "plan_id": plan_id,
@@ -400,38 +486,23 @@ class DecisionRunner:
                         })
                     continue
 
-                if plan_status == "REJECTED":
-                    counts["rejected"] += 1
-                    results.append({
-                        "plan_id": plan_id,
-                        "symbol": symbol,
-                        "decision": "REJECTED",
-                        "status": "REJECTED",
-                        "reason": "Existing rejection was retained.",
-                    })
-                    continue
-
-                if plan_status == "EXPIRED":
-                    counts["skipped"] += 1
-                    results.append({
-                        "plan_id": plan_id,
-                        "symbol": symbol,
-                        "decision": "SKIPPED",
-                        "status": "EXPIRED",
-                        "reason": "Swing plan has expired.",
-                    })
-                    continue
-
                 if plan_status not in {"PLANNED", "HOLD"}:
-                    counts["skipped"] += 1
+                    counts["failed"] += 1
+                    reason = (
+                        "Unsupported swing-plan status: "
+                        f"{plan_status or 'UNKNOWN'}."
+                    )
+                    errors.append({
+                        "plan_id": plan_id,
+                        "symbol": symbol,
+                        "error": reason,
+                    })
                     results.append({
                         "plan_id": plan_id,
                         "symbol": symbol,
-                        "decision": "SKIPPED",
-                        "status": plan_status or "UNKNOWN",
-                        "reason": (
-                            "Swing plan is not in a refreshable decision state."
-                        ),
+                        "decision": "FAILED",
+                        "status": "FAILED",
+                        "reason": reason,
                     })
                     continue
 

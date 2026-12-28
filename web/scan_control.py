@@ -94,26 +94,55 @@ class WebScanController:
         self._data.setdefault("qualified_plan_ids", [])
         self._data.setdefault("decision_eligible", False)
         self._data.setdefault("decision_eligibility_error", None)
+        if not isinstance(self._data.get("errors"), dict):
+            self._data["errors"] = {
+                "scan": self._data.get("errors"),
+                "decision": None,
+            }
 
-        if stored_operation_status != "RUNNING":
+        if (
+            stored_operation_status != "RUNNING"
+            and self._data.get("decision_status") != "RUNNING"
+        ):
             return
 
         self._data["completed_at"] = self._now()
-        if (
-            self._data.get("scan_status") in {"COMPLETED", "PARTIAL"}
-            and self._data.get("scan_loop_completed")
-            and self._data.get("decision_eligible")
-        ):
-            self._data["status"] = self._data["scan_status"]
-            self._data["operation_status"] = "DECISION_FAILED"
-            self._data["decision_status"] = "FAILED"
-            self._data.setdefault("errors", {})["decision"] = (
-                "Application restarted while DecisionRunner was running. "
-                "Retry decision processing; the completed scan is retained."
-            )
-            self._data["message"] = (
-                "Scan completed before restart; decision processing needs retry."
-            )
+        scan_status = self._data.get("scan_status")
+        decision_status = self._data.get("decision_status")
+        if scan_status in {"COMPLETED", "PARTIAL"}:
+            self._data["status"] = scan_status
+            if decision_status == "RUNNING":
+                self._data["operation_status"] = "DECISION_FAILED"
+                self._data["decision_status"] = "FAILED"
+                self._data.setdefault("errors", {})["decision"] = (
+                    "Application restarted while DecisionRunner was running. "
+                    "Retry decision processing; the completed scan is retained."
+                )
+                self._data["message"] = (
+                    "Scan completed before restart; DecisionRunner can be "
+                    "retried."
+                )
+            elif decision_status in {"FAILED", "PARTIAL"}:
+                self._data["operation_status"] = "DECISION_FAILED"
+                self._data["message"] = (
+                    "DecisionRunner did not finish before restart; retry is "
+                    "available."
+                )
+            elif decision_status == "COMPLETED":
+                self._data["operation_status"] = "COMPLETED"
+                self._data["message"] = (
+                    "DecisionRunner completed before restart."
+                )
+            else:
+                self._data["operation_status"] = (
+                    "COMPLETED"
+                    if scan_status == "COMPLETED"
+                    else "SCAN_PARTIAL"
+                )
+                self._data["message"] = (
+                    "Initial Scan finished before restart. Run DecisionRunner "
+                    "to process current persisted candidates."
+                )
         else:
             self._data["status"] = "INTERRUPTED"
             self._data["scan_status"] = "INTERRUPTED"
@@ -167,48 +196,47 @@ class WebScanController:
 
     def start(self):
         logger.info("WEB SCAN | Start request received")
-        retry_decisions = False
 
         with self._lock:
-            if self._data["operation_status"] == "RUNNING":
+            if (
+                self._data["operation_status"] == "RUNNING"
+                or self._data.get("decision_status") == "RUNNING"
+            ):
                 return {
                     **deepcopy(self._data),
-                    "message": "A Stage 1 operation is already running.",
+                    "success": False,
+                    "message": "A scan or decision operation is already running.",
                 }
-
             if (
                 self._data.get("scan_status") in {"COMPLETED", "PARTIAL"}
-                and self._data.get("scan_loop_completed")
-                and self._data.get("decision_eligible")
-                and self._data.get("decision_status") in {"FAILED", "PARTIAL"}
+                and self._data.get("decision_status")
+                in {"NOT_STARTED", "FAILED", "PARTIAL"}
             ):
-                retry_decisions = True
-                run_id = self._data["run_id"]
-                self._begin_decision_locked()
-            else:
-                self._data = self._initial_state()
-                run_id = str(uuid.uuid4())
-                now = self._now()
-                self._data.update({
-                    "run_id": run_id,
-                    "status": "RUNNING",
-                    "scan_status": "RUNNING",
-                    "operation_status": "RUNNING",
-                    "decision_status": "NOT_STARTED",
-                    "message": "Initial scan started.",
-                    "started_at": now,
-                    "scan_started_at": now,
-                })
-                self._persist_locked()
+                return {
+                    **deepcopy(self._data),
+                    "success": False,
+                    "message": (
+                        "DecisionRunner for the latest scan is pending. "
+                        "Run DecisionRunner before starting another scan."
+                    ),
+                }
 
-        if retry_decisions:
-            self._launch(
-                self._run_decisions,
-                run_id,
-                "web-decision-retry",
-            )
-        else:
-            self._launch(self._run_scan, run_id, "web-initial-scan")
+            self._data = self._initial_state()
+            run_id = str(uuid.uuid4())
+            now = self._now()
+            self._data.update({
+                "run_id": run_id,
+                "status": "RUNNING",
+                "scan_status": "RUNNING",
+                "operation_status": "RUNNING",
+                "decision_status": "NOT_STARTED",
+                "message": "Initial scan started.",
+                "started_at": now,
+                "scan_started_at": now,
+            })
+            self._persist_locked()
+
+        self._launch(self._run_scan, run_id, "web-initial-scan")
 
         return self.status()
 
@@ -222,37 +250,34 @@ class WebScanController:
             "decision_completed_at": None,
             "completed_at": None,
             "errors": {"scan": scan_error, "decision": None},
-            "message": "Retrying decision processing for the completed scan.",
+            "message": (
+                "Starting DecisionRunner for current persisted candidates."
+            ),
         })
         self._persist_locked()
 
     def retry_decisions(self):
         with self._lock:
-            if self._data.get("operation_status") == "RUNNING":
+            if (
+                self._data.get("operation_status") == "RUNNING"
+                or self._data.get("decision_status") == "RUNNING"
+            ):
                 return {
                     **deepcopy(self._data),
-                    "message": "A Stage 1 operation is already running.",
+                    "success": False,
+                    "message": "A scan or decision operation is already running.",
                 }
             if (
-                self._data.get("scan_status") not in {"COMPLETED", "PARTIAL"}
-                or not self._data.get("scan_loop_completed")
+                not self._data.get("run_id")
+                or self._data.get("scan_status")
+                not in {"COMPLETED", "PARTIAL"}
             ):
                 return {
                     **deepcopy(self._data),
                     "success": False,
                     "message": (
-                        "Decision retry requires a fully processed scan. "
-                        "Run Initial Scan first."
-                    ),
-                }
-            if not self._data.get("decision_eligible"):
-                return {
-                    **deepcopy(self._data),
-                    "success": False,
-                    "message": (
-                        self._data.get("decision_eligibility_error")
-                        or "Persisted qualified plans are not available "
-                        "for decision processing."
+                        "DecisionRunner requires a finished COMPLETED or "
+                        "PARTIAL Initial Scan."
                     ),
                 }
             if self._data.get("decision_status") == "COMPLETED":
@@ -289,9 +314,21 @@ class WebScanController:
         if not isinstance(results, list):
             return False, False, [], "Scanner results were not a list."
 
+        scanned_value = summary.get("scanned")
+        if isinstance(scanned_value, bool):
+            return False, False, [], (
+                "Scanner returned an invalid qualified count."
+            )
         try:
-            scanned = int(summary.get("scanned", len(results)))
+            scanned = int(scanned_value)
         except (TypeError, ValueError, OverflowError):
+            return False, False, [], (
+                "Scanner returned an invalid qualified count."
+            )
+        if (
+            isinstance(scanned_value, float)
+            and scanned_value != scanned
+        ):
             return False, False, [], (
                 "Scanner returned an invalid qualified count."
             )
@@ -302,6 +339,20 @@ class WebScanController:
 
         if progress_received:
             loop_completed = processed == total
+            summary_processed = summary.get("processed")
+            summary_total = summary.get("total")
+            if summary_processed is not None or summary_total is not None:
+                try:
+                    loop_completed = (
+                        loop_completed
+                        and summary_processed is not None
+                        and summary_total is not None
+                        and int(summary_processed) == int(summary_total)
+                        and int(summary_processed) == processed
+                        and int(summary_total) == total
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    loop_completed = False
             try:
                 eligible_total = summary.get("eligible_symbols")
                 if (
@@ -314,7 +365,10 @@ class WebScanController:
         else:
             summary_processed = summary.get("processed")
             summary_total = summary.get("total")
-            if summary_processed is not None or summary_total is not None:
+            if (
+                summary_processed is not None
+                or summary_total is not None
+            ):
                 try:
                     loop_completed = (
                         summary_processed is not None
@@ -324,7 +378,7 @@ class WebScanController:
                 except (TypeError, ValueError, OverflowError):
                     loop_completed = False
             else:
-                loop_completed = True
+                loop_completed = False
 
         if not loop_completed:
             return False, False, [], (
@@ -333,16 +387,32 @@ class WebScanController:
 
         plan_ids = []
         for item in results:
-            if not isinstance(item, dict) or not item.get("symbol"):
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("symbol"), str)
+                or not item["symbol"].strip()
+            ):
                 return True, False, [], (
                     "A qualified scan result is missing its symbol."
                 )
+            raw_plan_id = item.get("swing_plan_id")
+            if isinstance(raw_plan_id, bool):
+                return True, False, [], (
+                    "A qualified scan result has an invalid swing plan ID."
+                )
             try:
-                plan_id = int(item.get("swing_plan_id"))
+                plan_id = int(raw_plan_id)
             except (TypeError, ValueError, OverflowError):
                 return True, False, [], (
                     "A qualified scan result is missing its persisted "
                     "swing plan ID."
+                )
+            if (
+                isinstance(raw_plan_id, float)
+                and raw_plan_id != plan_id
+            ):
+                return True, False, [], (
+                    "A qualified scan result has an invalid swing plan ID."
                 )
             if plan_id <= 0:
                 return True, False, [], (
@@ -434,53 +504,26 @@ class WebScanController:
                     )
                     self._data["message"] = (
                         eligibility_error
-                        or f"DecisionRunner was not started after a "
+                        or f"DecisionRunner is unavailable after a "
                         f"{scan_status} scan."
                     )
                     self._data["completed_at"] = self._now()
                     self._persist_locked()
                     return
 
-                if not loop_completed:
-                    self._data["operation_status"] = (
-                        "SCAN_PARTIAL"
-                        if scan_status == "PARTIAL"
-                        else "INTERRUPTED"
-                    )
-                    self._data["errors"]["decision"] = eligibility_error
-                    self._data["message"] = (
-                        eligibility_error
-                        or "Scanner loop did not complete; decisions were "
-                        "not started."
-                    )
-                    self._data["completed_at"] = self._now()
-                    self._persist_locked()
-                    return
-
-                if not decision_eligible:
-                    self._data["operation_status"] = "DECISION_FAILED"
-                    self._data["decision_status"] = "FAILED"
-                    self._data["errors"]["decision"] = eligibility_error
-                    self._data["message"] = (
-                        eligibility_error
-                        or "Persisted qualified plans are unavailable."
-                    )
-                    self._data["completed_at"] = self._now()
-                    self._persist_locked()
-                    return
-
-                self._data["operation_status"] = "RUNNING"
-                self._data["decision_status"] = "RUNNING"
-                self._data["decision_started_at"] = self._now()
-                self._data["message"] = (
-                    "Scan completed; decision processing started for "
-                    "persisted qualified plans."
+                self._data["operation_status"] = (
+                    "COMPLETED"
+                    if scan_status == "COMPLETED"
+                    else "SCAN_PARTIAL"
                 )
-                # Persist the scan checkpoint before decision work so a
-                # restart can retry decisions without repeating the scan.
+                self._data["errors"]["decision"] = None
+                self._data["message"] = (
+                    "Initial Scan finished. Run DecisionRunner to process "
+                    "current persisted Watchlist and swing-plan candidates."
+                )
+                self._data["completed_at"] = self._now()
                 self._persist_locked()
-
-            self._run_decisions(run_id)
+                return
 
         except Exception as exc:
             logger.exception("WEB SCAN | Stage 1 failed | run_id=%s", run_id)
@@ -498,37 +541,225 @@ class WebScanController:
                 self._data["completed_at"] = self._now()
                 self._persist_locked()
 
+    @staticmethod
+    def _candidate_plan_ids(raw_plan_ids):
+        if not isinstance(raw_plan_ids, list):
+            raise ValueError(
+                "DecisionRunner candidate selection returned an invalid list."
+            )
+
+        plan_ids = []
+        for raw_plan_id in raw_plan_ids:
+            if isinstance(raw_plan_id, bool):
+                raise ValueError(
+                    "DecisionRunner candidate selection returned an "
+                    "invalid plan ID."
+                )
+            try:
+                plan_id = int(raw_plan_id)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    "DecisionRunner candidate selection returned an "
+                    "invalid plan ID."
+                ) from exc
+            if plan_id <= 0 or (
+                isinstance(raw_plan_id, float)
+                and raw_plan_id != plan_id
+            ):
+                raise ValueError(
+                    "DecisionRunner candidate selection returned an "
+                    "invalid plan ID."
+                )
+            plan_ids.append(plan_id)
+
+        if len(set(plan_ids)) != len(plan_ids):
+            raise ValueError(
+                "DecisionRunner candidate selection returned duplicate "
+                "plan IDs."
+            )
+        return plan_ids
+
+    @staticmethod
+    def _decision_response_error(summary, requested_plan_ids):
+        if not isinstance(summary, dict):
+            return "DecisionRunner returned a non-dictionary response."
+
+        raw_status = summary.get("status")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            return "DecisionRunner response is missing a status."
+        runner_status = raw_status.strip().upper()
+        if runner_status not in {"COMPLETED", "PARTIAL", "FAILED"}:
+            return (
+                "DecisionRunner returned an unknown status: "
+                f"{raw_status!r}."
+            )
+
+        raw_processed = summary.get("processed")
+        if isinstance(raw_processed, bool):
+            return "DecisionRunner returned an invalid processed count."
+        try:
+            processed = int(raw_processed)
+        except (TypeError, ValueError, OverflowError):
+            return "DecisionRunner returned an invalid processed count."
+        if (
+            isinstance(raw_processed, float)
+            and raw_processed != processed
+        ):
+            return "DecisionRunner returned an invalid processed count."
+        if processed != len(requested_plan_ids):
+            return (
+                "DecisionRunner processed "
+                f"{processed} of {len(requested_plan_ids)} requested plans."
+            )
+
+        results = summary.get("results")
+        if not isinstance(results, list):
+            return "DecisionRunner response results must be a list."
+        if len(results) != len(requested_plan_ids):
+            return (
+                "DecisionRunner returned "
+                f"{len(results)} outcomes for "
+                f"{len(requested_plan_ids)} requested plans."
+            )
+
+        expected_ids = set(requested_plan_ids)
+        returned_ids = set()
+        failed_results = 0
+        valid_result_statuses = {
+            "APPROVED", "HOLD", "REJECTED", "EXPIRED", "SKIPPED", "FAILED"
+        }
+        for result in results:
+            if not isinstance(result, dict):
+                return "DecisionRunner returned a malformed per-plan result."
+
+            raw_plan_id = result.get("plan_id")
+            if isinstance(raw_plan_id, bool):
+                return "DecisionRunner returned a result with an invalid ID."
+            try:
+                plan_id = int(raw_plan_id)
+            except (TypeError, ValueError, OverflowError):
+                return "DecisionRunner returned a result with an invalid ID."
+            if (
+                plan_id <= 0
+                or (
+                    isinstance(raw_plan_id, float)
+                    and raw_plan_id != plan_id
+                )
+            ):
+                return "DecisionRunner returned a result with an invalid ID."
+            if plan_id not in expected_ids:
+                return (
+                    "DecisionRunner returned an unrequested plan ID: "
+                    f"{plan_id}."
+                )
+            if plan_id in returned_ids:
+                return (
+                    "DecisionRunner returned duplicate outcomes for plan "
+                    f"{plan_id}."
+                )
+            returned_ids.add(plan_id)
+
+            raw_result_status = result.get("status")
+            if not isinstance(raw_result_status, str):
+                return (
+                    f"DecisionRunner returned an invalid outcome for plan "
+                    f"{plan_id}."
+                )
+            result_status = raw_result_status.strip().upper()
+            if result_status not in valid_result_statuses:
+                return (
+                    f"DecisionRunner returned unknown outcome "
+                    f"{raw_result_status!r} for plan {plan_id}."
+                )
+            if result_status == "FAILED":
+                failed_results += 1
+
+        missing_ids = expected_ids - returned_ids
+        if missing_ids:
+            return (
+                "DecisionRunner did not return outcomes for plan IDs: "
+                f"{sorted(missing_ids)}."
+            )
+
+        raw_failed = summary.get("failed")
+        if isinstance(raw_failed, bool):
+            return "DecisionRunner returned an invalid failed count."
+        try:
+            failed = int(raw_failed)
+        except (TypeError, ValueError, OverflowError):
+            return "DecisionRunner returned an invalid failed count."
+        if failed != failed_results:
+            return (
+                "DecisionRunner failed count does not match its per-plan "
+                "results."
+            )
+        if runner_status == "COMPLETED" and failed:
+            return (
+                "DecisionRunner reported COMPLETED with failed plan results."
+            )
+        if runner_status == "PARTIAL" and not failed:
+            return (
+                "DecisionRunner reported PARTIAL without failed plan results."
+            )
+        return None
+
     def _run_decisions(self, run_id):
+        runner = None
         try:
             with self._lock:
                 if self._data.get("run_id") != run_id:
                     return
-                plan_ids = list(
-                    self._data.get("qualified_plan_ids") or []
-                )
 
             runner = self._decision_runner_factory()
-            summary = runner.run(plan_ids=plan_ids)
-            if not isinstance(summary, dict):
-                summary = {"status": "COMPLETED"}
+            try:
+                plan_ids = self._candidate_plan_ids(
+                    runner.select_candidate_plan_ids()
+                )
+            except Exception:
+                close = getattr(runner, "close", None)
+                if callable(close):
+                    close()
+                raise
 
-            runner_status = str(
-                summary.get("status", "COMPLETED")
-            ).upper()
-            success = runner_status == "COMPLETED"
-            decision_status = (
-                "COMPLETED"
-                if success
-                else "FAILED"
-                if runner_status in {"FAILED", "ERROR"}
-                else "PARTIAL"
+            summary = runner.run(plan_ids=plan_ids)
+            response_error = self._decision_response_error(
+                summary,
+                plan_ids,
             )
+            runner_status = (
+                str(summary["status"]).strip().upper()
+                if response_error is None
+                else "FAILED"
+            )
+            success = response_error is None and runner_status == "COMPLETED"
+            decision_status = runner_status if response_error is None else "FAILED"
 
             with self._lock:
                 if self._data.get("run_id") != run_id:
                     return
                 scan_status = self._data.get("scan_status")
                 scan_error = (self._data.get("errors") or {}).get("scan")
+                summary_errors = (
+                    summary.get("error") or summary.get("errors")
+                    if isinstance(summary, dict)
+                    else None
+                )
+                if response_error:
+                    decision_error = (
+                        {
+                            "validation_error": response_error,
+                            "runner_errors": summary_errors,
+                        }
+                        if summary_errors
+                        else response_error
+                    )
+                else:
+                    decision_error = (
+                        summary_errors
+                        or f"DecisionRunner returned {runner_status}."
+                        if not success
+                        else None
+                    )
                 self._data.update({
                     "decision_status": decision_status,
                     "decision_completed_at": self._now(),
@@ -540,22 +771,19 @@ class WebScanController:
                     "completed_at": self._now(),
                     "errors": {
                         "scan": scan_error,
-                        "decision": (
-                            summary.get("error")
-                            or summary.get("errors")
-                            if not success
-                            else None
-                        ),
+                        "decision": decision_error,
                     },
                     "message": (
-                        (
-                            "Initial scan and decision processing completed."
-                            if scan_status == "COMPLETED"
-                            else "Partial scan completed; decisions finished "
-                            "for persisted qualified plans."
-                        )
+                        "DecisionRunner completed for all current persisted "
+                        "candidates."
                         if success
-                        else "Scan completed; decision processing needs retry."
+                        else (
+                            "DecisionRunner response could not be validated; "
+                            "review errors and retry."
+                            if response_error
+                            else "DecisionRunner did not complete successfully; "
+                            "review per-plan results and retry."
+                        )
                     ),
                 })
                 self._persist_locked()
@@ -576,8 +804,8 @@ class WebScanController:
                     "completed_at": self._now(),
                     "errors": {"scan": scan_error, "decision": str(exc)},
                     "message": (
-                        "Scan completed, but decision processing failed. "
-                        "Retry decisions without repeating the scan."
+                        "DecisionRunner failed. Review the error and retry "
+                        "without repeating Initial Scan."
                     ),
                 })
                 self._persist_locked()
