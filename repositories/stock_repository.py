@@ -3,6 +3,7 @@ import csv
 import json
 import re
 import sqlite3
+from pathlib import Path
 
 from config.paths import STOCK_MASTER_DB
 from utils.logger import get_logger
@@ -15,17 +16,26 @@ class StockRepository:
 
     TABLE = "tradefriend_stocmaster"
 
-    def __init__(self, db_path=STOCK_MASTER_DB):
+    def __init__(self, db_path=STOCK_MASTER_DB, read_only=False):
         self.db_path = str(db_path)
-        self.connection = sqlite3.connect(
-            self.db_path,
-            timeout=30,
-        )
+        if read_only:
+            database_uri = Path(self.db_path).resolve().as_uri()
+            self.connection = sqlite3.connect(
+                f"{database_uri}?mode=ro",
+                timeout=30,
+                uri=True,
+            )
+        else:
+            self.connection = sqlite3.connect(
+                self.db_path,
+                timeout=30,
+            )
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA busy_timeout = 5000")
 
         self._validate_table()
-        self._ensure_nifty500_column()
+        if not read_only:
+            self._ensure_nifty500_column()
 
     def _ensure_nifty500_column(self):
         columns = {

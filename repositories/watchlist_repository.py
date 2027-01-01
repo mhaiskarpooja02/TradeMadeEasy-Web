@@ -54,16 +54,17 @@ class WatchlistRepository:
         with self.connection:
             ensure_watchlist_decision_columns(self.connection)
 
-    def upsert(self, symbol, strategy, bias, score):
+    def upsert(self, symbol, strategy, bias, score, swing_plan_id=None):
         symbol = str(symbol).strip().upper()
 
         logger.info(
             "WATCHLIST REPOSITORY | Upsert requested | "
-            "Symbol=%s | Strategy=%s | Bias=%s | Score=%s",
+            "Symbol=%s | Strategy=%s | Bias=%s | Score=%s | Plan ID=%s",
             symbol,
             strategy,
             bias,
             score,
+            swing_plan_id,
         )
 
         if not symbol:
@@ -71,71 +72,52 @@ class WatchlistRepository:
 
         try:
             with self.connection:
-                self.connection.execute(
+                existing = self.connection.execute(
                     """
-                    INSERT INTO tradefriend_watchlist (
-                        symbol, strategy, bias, score,
-                        scanned_on, status
-                    )
-                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'WATCH')
-                    ON CONFLICT(symbol) DO UPDATE SET
-                        strategy = CASE
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 = 'ARCHIVED'
-                            THEN tradefriend_watchlist.strategy
-                            ELSE excluded.strategy
-                        END,
-                        bias = CASE
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 = 'ARCHIVED'
-                            THEN tradefriend_watchlist.bias
-                            ELSE excluded.bias
-                        END,
-                        score = CASE
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 = 'ARCHIVED'
-                            THEN tradefriend_watchlist.score
-                            ELSE excluded.score
-                        END,
-                        scanned_on = CASE
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 = 'ARCHIVED'
-                            THEN tradefriend_watchlist.scanned_on
-                            ELSE CURRENT_TIMESTAMP
-                        END,
-                        status = CASE
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 IN ('APPROVED', 'ARCHIVED')
-                            THEN tradefriend_watchlist.status
-                            ELSE 'WATCH'
-                        END,
-                        decision_reason = CASE
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 = 'ARCHIVED'
-                            THEN tradefriend_watchlist.decision_reason
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 IN ('REJECTED', 'EXPIRED')
-                            THEN NULL
-                            ELSE tradefriend_watchlist.decision_reason
-                        END,
-                        decision_at = CASE
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 = 'ARCHIVED'
-                            THEN tradefriend_watchlist.decision_at
-                            WHEN UPPER(tradefriend_watchlist.status)
-                                 IN ('REJECTED', 'EXPIRED')
-                            THEN NULL
-                            ELSE tradefriend_watchlist.decision_at
-                        END
+                    SELECT id, status
+                    FROM tradefriend_watchlist
+                    WHERE UPPER(symbol) = ? AND swing_plan_id IS ?
+                    LIMIT 1
                     """,
-                    (symbol, strategy, bias, score),
-                )
+                    (symbol, swing_plan_id),
+                ).fetchone()
+                if existing is None:
+                    self.connection.execute(
+                        """
+                        INSERT INTO tradefriend_watchlist (
+                            symbol, strategy, bias, score,
+                            scanned_on, status, swing_plan_id
+                        )
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'WATCH', ?)
+                        """,
+                        (symbol, strategy, bias, score, swing_plan_id),
+                    )
+                elif str(existing["status"] or "").strip().upper() != "ARCHIVED":
+                    self.connection.execute(
+                        """
+                        UPDATE tradefriend_watchlist
+                        SET strategy = ?, bias = ?, score = ?,
+                            scanned_on = CURRENT_TIMESTAMP,
+                            status = CASE
+                                WHEN UPPER(COALESCE(status, '')) = 'APPROVED'
+                                THEN status ELSE 'WATCH' END,
+                            decision_reason = CASE
+                                WHEN UPPER(COALESCE(status, '')) IN ('REJECTED', 'EXPIRED')
+                                THEN NULL ELSE decision_reason END,
+                            decision_at = CASE
+                                WHEN UPPER(COALESCE(status, '')) IN ('REJECTED', 'EXPIRED')
+                                THEN NULL ELSE decision_at END
+                        WHERE id = ?
+                        """,
+                        (strategy, bias, score, existing["id"]),
+                    )
 
             logger.info(
                 "WATCHLIST REPOSITORY | Upsert successful | "
-                "Symbol=%s | Score=%s",
+                "Symbol=%s | Score=%s | Plan ID=%s",
                 symbol,
                 score,
+                swing_plan_id,
             )
 
             return True
@@ -158,6 +140,7 @@ class WatchlistRepository:
             strategy=row.get("strategy"),
             bias=row.get("bias"),
             score=row.get("score"),
+            swing_plan_id=row.get("swing_plan_id"),
         )
 
     def fetch_all(self):
@@ -231,6 +214,22 @@ class WatchlistRepository:
 
         return cursor.rowcount > 0
 
+    def archive_for_plan(self, swing_plan_id):
+        """Archive only the Watchlist row explicitly linked to this plan."""
+        if swing_plan_id is None:
+            return False
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE tradefriend_watchlist
+                SET status = 'ARCHIVED'
+                WHERE swing_plan_id = ?
+                  AND UPPER(COALESCE(status, '')) != 'ARCHIVED'
+                """,
+                (int(swing_plan_id),),
+            )
+        return cursor.rowcount == 1
+
     def fetch_by_symbol(self, symbol):
         normalized_symbol = str(symbol or "").strip().upper()
         row = self.connection.execute(
@@ -238,6 +237,11 @@ class WatchlistRepository:
             SELECT *
             FROM tradefriend_watchlist
             WHERE UPPER(symbol) = ?
+            ORDER BY CASE
+                WHEN UPPER(COALESCE(status, '')) IN ('WATCH', 'APPROVED')
+                THEN 0 ELSE 1 END,
+                id DESC
+            LIMIT 1
             """,
             (normalized_symbol,),
         ).fetchone()
@@ -253,11 +257,17 @@ class WatchlistRepository:
     ):
         query = """
             DELETE FROM tradefriend_watchlist
-            WHERE UPPER(symbol) = ?
-              AND UPPER(COALESCE(status, '')) = ?
-              AND scanned_on IS ?
-              AND decision_at IS ?
-              AND decision_reason IS ?
+            WHERE id = (
+                SELECT id
+                FROM tradefriend_watchlist
+                WHERE UPPER(symbol) = ?
+                  AND UPPER(COALESCE(status, '')) = ?
+                  AND scanned_on IS ?
+                  AND decision_at IS ?
+                  AND decision_reason IS ?
+                ORDER BY id DESC
+                LIMIT 1
+            )
         """
         with self.connection:
             cursor = self.connection.execute(

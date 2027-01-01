@@ -483,7 +483,7 @@ class TradeScheduler:
 
     @staticmethod
     @serialized_paper_monitor_cycle
-    def _run_paper_trade_monitoring():
+    def _run_paper_trade_monitoring(dependencies=None):
         """
         Monitor open PAPER trades and simulate/reconcile exit fills.
 
@@ -498,11 +498,19 @@ class TradeScheduler:
                 "reason": "PAPER_MODE_NOT_ENABLED",
             }
 
-        stock_repo = StockRepository()
-        trade_repo = TradeRepository()
-        order_repo = OrderRepository()
-        settings_repo = SettingsRepository()
-        trade_history_repo = TradeHistoryRepository()
+        dependencies = dependencies or {}
+        stock_repo = dependencies.get("stock_repo") or StockRepository()
+        trade_repo = dependencies.get("trade_repo") or TradeRepository()
+        order_repo = dependencies.get("order_repo") or OrderRepository()
+        settings_repo = dependencies.get("settings_repo") or SettingsRepository()
+        trade_history_repo = (
+            dependencies.get("trade_history_repo")
+            or TradeHistoryRepository()
+        )
+        status_provider = (
+            dependencies.get("status_provider")
+            or TradeScheduler._paper_exit_fill_status
+        )
 
         try:
             trade_finalizer = TradeFinalizer(
@@ -513,7 +521,7 @@ class TradeScheduler:
             reconciler = OrderReconciler(
                 order_repo=order_repo,
                 trade_repo=trade_repo,
-                status_provider=TradeScheduler._paper_exit_fill_status,
+                status_provider=status_provider,
                 settings_repo=settings_repo,
                 trade_finalizer=trade_finalizer,
             )
@@ -619,7 +627,10 @@ class TradeScheduler:
 
                 return summary
 
-            market_data_provider = NSEQuoteProvider()
+            market_data_provider = (
+                dependencies.get("market_data_provider")
+                or NSEQuoteProvider()
+            )
 
             trailing_manager = TrailingStopManager(
                 trade_repo
@@ -731,6 +742,7 @@ class TradeScheduler:
                                     "PARTIAL_BOOK",
                                 ),
                                 paper_fill_price=prices[trade_id],
+                                action_type=partial_booking.get("action"),
                             )
                         )
 
@@ -739,6 +751,21 @@ class TradeScheduler:
                             and order_result.get("success")
                         ):
                             created_orders += 1
+                            attach = getattr(
+                                trade_repo,
+                                "attach_adverse_reduction_order",
+                                None,
+                            )
+                            if partial_booking.get("action") == "ADVERSE_REDUCTION" and callable(attach):
+                                attach(trade_id, order_result["order_id"])
+                            elif partial_booking.get("action") == "PROFIT_BOOKING":
+                                attach_profit = getattr(trade_repo, "attach_profit_milestone_order", None)
+                                if callable(attach_profit):
+                                    attach_profit(trade_id, 50, order_result["order_id"], quantity)
+                        elif partial_booking.get("action") == "PROFIT_BOOKING":
+                            release_profit = getattr(trade_repo, "release_profit_milestone", None)
+                            if callable(release_profit):
+                                release_profit(trade_id, 50)
 
                     elif (
                         exit_signal
@@ -759,6 +786,14 @@ class TradeScheduler:
                             created_orders += 1
 
                 except Exception:
+                    if partial_booking and partial_booking.get("action") == "ADVERSE_REDUCTION":
+                        release = getattr(trade_repo, "release_adverse_reduction", None)
+                        if callable(release):
+                            release(trade_id)
+                    elif partial_booking and partial_booking.get("action") == "PROFIT_BOOKING":
+                        release_profit = getattr(trade_repo, "release_profit_milestone", None)
+                        if callable(release_profit):
+                            release_profit(trade_id, 50)
                     logger.exception(
                         "PAPER exit execution failed for trade %s",
                         trade_id,

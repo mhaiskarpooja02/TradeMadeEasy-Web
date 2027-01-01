@@ -1,6 +1,7 @@
 
 import sys
 import traceback
+import importlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -14,19 +15,111 @@ sys.path.insert(0, str(ROOT))
 
 passed = 0
 failed = 0
+discovered = 0
+executed = 0
+skipped = 0
+failure_details = []
 
 
 def check(name, test):
-    global passed, failed
+    global passed, failed, discovered, executed
 
+    discovered += 1
+    executed += 1
     try:
         test()
         print(f"[PASS] {name}")
         passed += 1
     except Exception:
-        print(f"[FAIL] {name}")
+        test_name = f"{test.__module__}.{test.__name__}"
+        print(f"[FAIL] {name} ({test_name})")
+        failure_details.append(test_name)
         traceback.print_exc()
         failed += 1
+
+
+def record_skip(name, reason):
+    global discovered, skipped
+
+    discovered += 1
+    skipped += 1
+    print(f"[SKIP] {name} - {reason}")
+
+
+def run_required_regression_modules():
+    global discovered, executed, passed, failed, skipped
+
+    import unittest
+
+    loader = unittest.TestLoader()
+    for module_name in (
+        "tests.test_advanced_position_management_regression",
+        "tests.test_initial_scanner_visibility",
+        "tests.test_angel_historical_data_provider",
+    ):
+        print(f"\nRunning required regression module: {module_name}")
+        suite = loader.loadTestsFromName(module_name)
+        case_count = suite.countTestCases()
+        discovered += case_count
+        if case_count == 0:
+            failed += 1
+            failure_details.append(f"{module_name} (no tests discovered)")
+            print(f"[FAIL] {module_name}: no tests discovered")
+            continue
+
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        case_skips = len(result.skipped)
+        case_failures = len(result.failures) + len(result.errors)
+        executed += result.testsRun - case_skips
+        skipped += case_skips
+        failed += case_failures
+        passed += result.testsRun - case_skips - case_failures
+        failure_details.extend(
+            test.id() for test, _ in result.failures + result.errors
+        )
+
+
+def isolate_default_watchlist_repository():
+    import atexit
+    from unittest.mock import patch
+
+    import core.trade_finalizer as finalizer_module
+    from repositories.watchlist_repository import WatchlistRepository
+
+    temp_dir = tempfile.TemporaryDirectory()
+    test_db_path = Path(temp_dir.name) / "isolated_watchlist.db"
+    connection = sqlite3.connect(test_db_path)
+    connection.execute(
+        """
+        CREATE TABLE tradefriend_watchlist (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            strategy TEXT,
+            bias TEXT,
+            score INTEGER DEFAULT 0,
+            scanned_on TEXT,
+            status TEXT DEFAULT 'WATCH',
+            swing_plan_id INTEGER,
+            decision_reason TEXT,
+            decision_at TEXT
+        )
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    class IsolatedWatchlistRepository(WatchlistRepository):
+        def __init__(self, db_path=None):
+            super().__init__(db_path or test_db_path)
+
+    patcher = patch.object(
+        finalizer_module,
+        "WatchlistRepository",
+        IsolatedWatchlistRepository,
+    )
+    patcher.start()
+    atexit.register(patcher.stop)
+    atexit.register(temp_dir.cleanup)
 
 
 def test_angel_client():
@@ -1052,6 +1145,18 @@ def test_trade_monitor_four_stage_booking():
         def fetch_open_trades(self):
             return []
 
+        def __init__(self):
+            self.claimed_milestones = set()
+
+        def claim_profit_milestone(self, trade_id, milestone):
+            key = (trade_id, milestone)
+            if key in self.claimed_milestones:
+                return False
+            self.claimed_milestones.add(key)
+            return True
+
+    trade_repo = TradeRepo()
+
     def monitor(progress, booked_qty):
         remaining_qty = 8 - booked_qty
         ltp = 100 + (100 * progress)
@@ -1069,38 +1174,41 @@ def test_trade_monitor_four_stage_booking():
             "partial_booked_qty": booked_qty,
         }
 
-        service = TradeMonitor(
-            TradeRepo(),
-            StockRepo(),
-            MarketData(ltp),
-        )
+        service = TradeMonitor(trade_repo, StockRepo(), MarketData(ltp))
 
         return service.monitor_trade(trade)
 
-    # Stage 1: 25%
+    # 25% target progress does not book profit.
     result = monitor(0.25, 0)
-    assert result["partial_booking"]["quantity"] == 2
-    assert result["partial_booking"]["stage"] == 1
+    assert result["target_progress"] == 25
+    assert result["partial_booking"] is None
+    assert result["partial_booked_qty"] == 0
+    assert result["completed_profit_stages"] == 0
 
-    # Stage 2: 50%
-    result = monitor(0.50, 2)
-    assert result["partial_booking"]["quantity"] == 2
+    # 50% is the profit-booking milestone; its pending fill is not booked.
+    result = monitor(0.50, 0)
+    assert result["partial_booking"]["action"] == "PROFIT_BOOKING"
+    assert result["partial_booking"]["quantity"] == 4
     assert result["partial_booking"]["stage"] == 2
+    assert result["partial_booked_qty"] == 0
+    assert result["remaining_qty"] == 8
 
-    # Stage 3: 75%
+    # 75% progress does not repeat the confirmed 50% booking.
     result = monitor(0.75, 4)
-    assert result["partial_booking"]["quantity"] == 2
-    assert result["partial_booking"]["stage"] == 3
+    assert result["target_progress"] == 75
+    assert result["partial_booking"] is None
+    assert result["partial_booked_qty"] == 4
+    assert result["completed_profit_stages"] == 2
 
-    # Stage 4: 100% - close remaining quantity
-    result = monitor(1.00, 6)
+    # 100% target progress closes the remaining position.
+    result = monitor(1.00, 4)
     assert result["exit_signal"] == "TARGET_HIT_FULL"
     assert result["partial_booking"] is None
-    assert result["remaining_qty"] == 2
+    assert result["remaining_qty"] == 4
 
-    print("25% booking: OK")
-    print("50% booking: OK")
-    print("75% booking: OK")
+    print("25% profit progress: OK")
+    print("50% profit booking: OK")
+    print("75% duplicate-booking prevention: OK")
     print("100% final exit: OK")
 
 
@@ -2339,6 +2447,7 @@ def test_trade_history_requires_source_trade_id():
             )
 
 def main():
+    isolate_default_watchlist_repository()
     print("=" * 55)
     print("TRADEMADEEASY - CENTRAL VERIFICATION")
     print("=" * 55)
@@ -2362,7 +2471,10 @@ def main():
     check("Morning confirmation", test_morning_confirmation)
     check("Risk and decision components", test_existing_core_imports)
     check("100 INR per-trade risk cap", test_risk_cap_100)
-    check("Instrument database inspection", inspect_instrument_database)
+    record_skip(
+        "Production instrument database inspection",
+        "disabled to keep the consolidated run isolated from repository databases",
+    )
     check("Angel One symbol resolver", test_symbol_resolver)
     check("Swing plan repository", test_swing_plan_repository)
     check(
@@ -2548,6 +2660,12 @@ def main():
     "Order reconciliation archives fully closed trade",
     test_order_reconciler_archives_fully_closed_trade
     )
+
+    check(
+        "Historical plan revalidation V01-V10",
+        test_historical_plan_revalidation_outcomes,
+    )
+    
     check(
         "Order reconciliation preserves partial exit",
         test_order_reconciler_does_not_archive_partial_exit
@@ -2557,27 +2675,29 @@ def main():
         test_trade_monitor_four_stage_booking
     )
 
-    import os
-
-    if os.environ.get("RUN_NSE_LIVE_TEST") == "1":
-        check(
-            "NSE live five-symbol historical retrieval",
-            test_nse_live_history
-        )
-    else:
-        print("[SKIP] NSE live test - not enabled")
-
-    if os.environ.get("RUN_NSE_STOCK_MASTER_TEST") == "1":
-        check(
-            "NSE live stock-master ten-symbol retrieval",
-            test_nse_live_stock_master
-        )
-    else:
-        print("[SKIP] NSE stock-master test - not enabled")
+    run_required_regression_modules()
+    record_skip(
+        "NSE live five-symbol historical retrieval",
+        "external network access is disabled for this validation",
+    )
+    record_skip(
+        "NSE live stock-master ten-symbol retrieval",
+        "external network access is disabled for this validation",
+    )
 
     print("\n" + "=" * 55)
     print(f"PASSED: {passed}")
     print(f"FAILED: {failed}")
+    print(
+        "DISCOVERED: {0} | EXECUTED: {1} | PASSED: {2} | "
+        "FAILED: {3} | SKIPPED: {4}".format(
+            discovered, executed, passed, failed, skipped
+        )
+    )
+    if failure_details:
+        print("FAILING TESTS:")
+        for test_name in failure_details:
+            print(f" - {test_name}")
     print("=" * 55)
 
     if failed:
@@ -2702,12 +2822,16 @@ def test_swing_plan_repository():
 
         conn.execute("""
             CREATE TABLE tradefriend_watchlist (
-                symbol TEXT PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL UNIQUE,
                 strategy TEXT,
                 bias TEXT,
                 score INTEGER DEFAULT 0,
                 scanned_on TEXT,
-                status TEXT DEFAULT 'WATCH'
+                status TEXT DEFAULT 'WATCH',
+                swing_plan_id INTEGER,
+                decision_reason TEXT,
+                decision_at TEXT
             )
         """)
 
@@ -2848,6 +2972,15 @@ def test_swing_plan_repository():
                 "sl": 95,
                 "target1": 110,
             })
+            repo.connection.execute(
+                """
+                UPDATE tradefriend_watchlist
+                SET swing_plan_id = ?
+                WHERE symbol = 'TRANSITION-EQ'
+                """,
+                (transition_id,),
+            )
+            repo.connection.commit()
             assert repo.mark_decision_and_watchlist(
                 transition_id,
                 "TRANSITION-EQ",
@@ -2910,6 +3043,15 @@ def test_swing_plan_repository():
                     "sl": 95,
                     "target1": 110,
                 })
+                repo.connection.execute(
+                    """
+                    UPDATE tradefriend_watchlist
+                    SET swing_plan_id = ?
+                    WHERE symbol = ?
+                    """,
+                    (plan_id, symbol),
+                )
+                repo.connection.commit()
                 assert repo.mark_decision_and_watchlist(
                     plan_id,
                     symbol,
@@ -2923,7 +3065,9 @@ def test_swing_plan_repository():
                     """,
                     (symbol,),
                 ).fetchone()
-                assert status_row["status"] == "WATCH"
+                assert status_row["status"] == (
+                    "REJECTED" if decision == "REJECTED" else "WATCH"
+                )
                 assert status_row["decision_reason"] == (
                     f"{decision} test reason"
                 )
@@ -2942,6 +3086,15 @@ def test_swing_plan_repository():
                 "sl": 95,
                 "target1": 110,
             })
+            repo.connection.execute(
+                """
+                UPDATE tradefriend_watchlist
+                SET swing_plan_id = ?
+                WHERE symbol = 'ARCHIVED-EQ'
+                """,
+                (archived_plan_id,),
+            )
+            repo.connection.commit()
             try:
                 repo.mark_decision_and_watchlist(
                     archived_plan_id,
@@ -3009,12 +3162,16 @@ def test_expired_plan_watchlist_synchronization():
         """)
         connection.execute("""
             CREATE TABLE tradefriend_watchlist (
-                symbol TEXT PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL UNIQUE,
                 strategy TEXT,
                 bias TEXT,
                 score INTEGER DEFAULT 0,
                 scanned_on TEXT,
-                status TEXT DEFAULT 'WATCH'
+                status TEXT DEFAULT 'WATCH',
+                swing_plan_id INTEGER,
+                decision_reason TEXT,
+                decision_at TEXT
             )
         """)
         connection.execute("""
@@ -3057,6 +3214,14 @@ def test_expired_plan_watchlist_synchronization():
                     VALUES (?, ?, ?)
                     """,
                     (symbol, status, expiry_date),
+                )
+                repo.connection.execute(
+                    """
+                    UPDATE tradefriend_watchlist
+                    SET swing_plan_id = ?
+                    WHERE symbol = ?
+                    """,
+                    (cursor.lastrowid, symbol),
                 )
                 return cursor.lastrowid
 
@@ -3130,7 +3295,7 @@ def test_expired_plan_watchlist_synchronization():
 
             assert fetch_plan_status(newly_expired_id) == "EXPIRED"
             newly_expired = fetch_watchlist("NEW-EXPIRED")
-            assert newly_expired["status"] == "WATCH"
+            assert newly_expired["status"] == "EXPIRED"
             assert newly_expired["decision_reason"] == (
                 f"Swing plan expired on {yesterday}."
             )
@@ -3139,7 +3304,7 @@ def test_expired_plan_watchlist_synchronization():
 
             assert fetch_plan_status(already_expired_id) == "EXPIRED"
             repaired = fetch_watchlist("REPAIR-EXPIRED")
-            assert repaired["status"] == "WATCH"
+            assert repaired["status"] == "EXPIRED"
             assert repaired["decision_reason"] == (
                 f"Swing plan expired on {yesterday}."
             )
@@ -3214,12 +3379,16 @@ def test_watchlist_archive_status_preservation():
         try:
             connection.execute("""
                 CREATE TABLE tradefriend_watchlist (
-                    symbol TEXT PRIMARY KEY,
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL UNIQUE,
                     strategy TEXT,
                     bias TEXT,
                     score INTEGER DEFAULT 0,
                     scanned_on TEXT,
-                    status TEXT DEFAULT 'WATCH'
+                    status TEXT DEFAULT 'WATCH',
+                    swing_plan_id INTEGER,
+                    decision_reason TEXT,
+                    decision_at TEXT
                 )
             """)
             connection.executemany(
@@ -3266,6 +3435,7 @@ def test_watchlist_archive_status_preservation():
 
 
 def test_daily_scanner_batch():
+    from unittest.mock import patch
     from core.indicator_calculator import IndicatorCalculator
     from core.market_data_processor import MarketDataProcessor
     from core.swing_entry_planner import SwingEntryPlanner
@@ -3406,8 +3576,23 @@ def test_daily_scanner_batch():
         plan_repo=plans,
     )
 
+    report_stub = {
+        "report_generation_status": "SKIPPED_TEST",
+        "pdf_status": "SKIPPED_TEST",
+        "csv_status": "SKIPPED_TEST",
+        "pdf_path": None,
+        "csv_path": None,
+        "email_status": "DISABLED",
+        "report_error": None,
+    }
     try:
-        summary = scanner.run()
+        with patch.object(
+            DailyScanner,
+            "_generate_reports",
+            return_value=report_stub,
+        ) as generate_reports:
+            summary = scanner.run()
+            generate_reports.assert_called_once()
     finally:
         scanner.close()
 
@@ -3433,6 +3618,7 @@ def test_daily_scanner_batch():
 
 
 def test_daily_scanner_continues_after_stock_failure():
+    from unittest.mock import patch
     from core.daily_scanner import DailyScanner
     from core.market_data_processor import MarketDataProcessor
 
@@ -3497,8 +3683,23 @@ def test_daily_scanner_continues_after_stock_failure():
         trade_repo=FakeTradeRepository(),
     )
 
+    report_stub = {
+        "report_generation_status": "SKIPPED_TEST",
+        "pdf_status": "SKIPPED_TEST",
+        "csv_status": "SKIPPED_TEST",
+        "pdf_path": None,
+        "csv_path": None,
+        "email_status": "DISABLED",
+        "report_error": None,
+    }
     try:
-        summary = scanner.run()
+        with patch.object(
+            DailyScanner,
+            "_generate_reports",
+            return_value=report_stub,
+        ) as generate_reports:
+            summary = scanner.run()
+            generate_reports.assert_called_once()
     finally:
         scanner.close()
 
@@ -3514,101 +3715,173 @@ def test_daily_scanner_continues_after_stock_failure():
 def test_nifty500_membership_import():
     from repositories.stock_repository import StockRepository
 
-    repo = StockRepository()
-    try:
-        first = repo.get_active_nifty500_symbols()
-        second = repo.get_active_nifty500_symbols()
-        symbols = [row["symbol"] for row in first]
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "stock_master.db"
+        _create_nifty500_stock_fixture(db_path)
+        repo = StockRepository(db_path)
+        try:
+            first = repo.get_active_nifty500_symbols()
+            second = repo.get_active_nifty500_symbols()
+            symbols = [row["symbol"] for row in first]
 
-        assert len(first) == 500
-        assert len(set(symbols)) == 500
-        assert second == first
-        assert {row["symbol"] for row in second} == set(symbols)
+            assert len(first) == 500
+            assert len(set(symbols)) == 500
+            assert second == first
+            assert {row["symbol"] for row in second} == set(symbols)
 
-        counts = repo.connection.execute(
+            counts = repo.connection.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN is_nifty500 = 1 THEN 1 ELSE 0 END) AS members,
+                    SUM(CASE WHEN is_nifty500 = 0 THEN 1 ELSE 0 END) AS nonmembers
+                FROM tradefriend_stocmaster
+                """
+            ).fetchone()
+            assert counts["total"] == 1723
+            assert counts["members"] == 500
+            assert counts["nonmembers"] == 1223
+
+            nsl = repo.get_active_symbol("NSLNISP-EQ")
+            assert nsl["symbol"] == "NSLNISP-EQ"
+            assert nsl["symbol_name"] == "NSL"
+            assert nsl["token"] == "14180"
+
+            stl = repo.get_active_symbol("STLTECH-BE")
+            assert stl["symbol"] == "STLTECH-BE"
+            assert stl["token"] == "9313"
+            assert stl["trading_symbol"] == "STLTECH_BE"
+
+            outside = repo.connection.execute(
+                """
+                SELECT symbol, token, is_active, is_nifty500
+                FROM tradefriend_stocmaster
+                WHERE symbol = '20MICRONS-EQ'
+                """
+            ).fetchone()
+            assert tuple(outside) == ("20MICRONS-EQ", "16921", 1, 0)
+        finally:
+            repo.close()
+
+
+def _create_nifty500_stock_fixture(db_path):
+    connection = sqlite3.connect(db_path)
+    connection.execute(
+        """
+        CREATE TABLE tradefriend_stocmaster (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL UNIQUE,
+            symbol_name TEXT NOT NULL,
+            token TEXT NOT NULL,
+            symbolnameltp TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            is_nifty500 INTEGER NOT NULL DEFAULT 0,
+            created_on TEXT,
+            updated_on TEXT,
+            deactivated_on TEXT
+        )
+        """
+    )
+    rows = [
+        ("NSLNISP-EQ", "NSL", "14180", "NSL_EQ", 1),
+        ("STLTECH-BE", "STLTECH", "9313", "STLTECH_BE", 1),
+    ]
+    rows.extend(
+        (
+            f"TEST{index:03d}-EQ",
+            f"TEST{index:03d}",
+            str(20000 + index),
+            f"TEST{index:03d}_EQ",
+            1,
+        )
+        for index in range(498)
+    )
+    rows.append(("20MICRONS-EQ", "20MICRONS", "16921", "20MICRONS_EQ", 0))
+    rows.extend(
+        (
+            f"OUT{index:04d}-EQ",
+            f"OUT{index:04d}",
+            str(30000 + index),
+            f"OUT{index:04d}_EQ",
+            0,
+        )
+        for index in range(1222)
+    )
+    with connection:
+        connection.executemany(
             """
-            SELECT
-                COUNT(*) AS total,
-                SUM(CASE WHEN is_nifty500 = 1 THEN 1 ELSE 0 END) AS members,
-                SUM(CASE WHEN is_nifty500 = 0 THEN 1 ELSE 0 END) AS nonmembers
-            FROM tradefriend_stocmaster
+            INSERT INTO tradefriend_stocmaster (
+                symbol, symbol_name, token, symbolnameltp,
+                is_active, is_nifty500
+            ) VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            rows[:500],
+        )
+        connection.executemany(
             """
-        ).fetchone()
-        assert counts["total"] == 1723
-        assert counts["members"] == 500
-        assert counts["nonmembers"] == 1223
-
-        nsl = repo.get_active_symbol("NSLNISP-EQ")
-        assert nsl["symbol"] == "NSLNISP-EQ"
-        assert nsl["symbol_name"] == "NSL"
-        assert nsl["token"] == "14180"
-
-        stl = repo.get_active_symbol("STLTECH-BE")
-        assert stl["symbol"] == "STLTECH-BE"
-        assert stl["token"] == "9313"
-        assert stl["trading_symbol"] == "STLTECH_BE"
-
-        outside = repo.connection.execute(
-            """
-            SELECT symbol, token, is_active, is_nifty500
-            FROM tradefriend_stocmaster
-            WHERE symbol = '20MICRONS-EQ'
-            """
-        ).fetchone()
-        assert tuple(outside) == ("20MICRONS-EQ", "16921", 1, 0)
-    finally:
-        repo.close()
+            INSERT INTO tradefriend_stocmaster (
+                symbol, symbol_name, token, symbolnameltp,
+                is_active, is_nifty500
+            ) VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            rows[500:],
+        )
+    connection.close()
 
 
 def test_nifty500_instrument_import():
     import re
-    from unittest.mock import patch
     from repositories.stock_repository import StockRepository
 
-    repo = StockRepository()
-    try:
-        # The scanner universe query must work without opening any CSV/JSON input.
-        with patch(
-            "builtins.open",
-            side_effect=AssertionError("Stock reference file access is forbidden"),
-        ):
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "stock_master.db"
+        _create_nifty500_stock_fixture(db_path)
+        repo = StockRepository(db_path)
+        try:
             members = repo.get_active_nifty500_symbols()
+            assert len(members) == 500
+            assert len({row["symbol"] for row in members}) == 500
+            assert len({str(row["token"]) for row in members}) == 500
+            assert all(
+                re.fullmatch(r"[0-9]+", str(row["token"]))
+                for row in members
+            )
 
-        assert len(members) == 500
-        assert len({row["symbol"] for row in members}) == 500
-        assert len({str(row["token"]) for row in members}) == 500
-        assert all(re.fullmatch(r"[0-9]+", str(row["token"])) for row in members)
+            rows = repo.connection.execute(
+                """
+                SELECT symbol, symbol_name, token, symbolnameltp,
+                       is_active, is_nifty500
+                FROM tradefriend_stocmaster
+                WHERE is_nifty500 = 1
+                ORDER BY symbol
+                """
+            ).fetchall()
+            assert len(rows) == 500
+            assert all(row["is_active"] == 1 for row in rows)
+            assert all(
+                row["symbol"].endswith(("-EQ", "-BE", "-RR"))
+                for row in rows
+            )
+            assert all(
+                row["symbolnameltp"]
+                and row["token"] is not None
+                and str(row["token"]).isdigit()
+                for row in rows
+            )
 
-        rows = repo.connection.execute(
-            """
-            SELECT symbol, symbol_name, token, symbolnameltp,
-                   is_active, is_nifty500
-            FROM tradefriend_stocmaster
-            WHERE is_nifty500 = 1
-            ORDER BY symbol
-            """
-        ).fetchall()
-        assert len(rows) == 500
-        assert all(row["is_active"] == 1 for row in rows)
-        assert all(row["symbol"].endswith(("-EQ", "-BE", "-RR")) for row in rows)
-        assert all(
-            row["symbolnameltp"]
-            and row["token"] is not None
-            and str(row["token"]).isdigit()
-            for row in rows
-        )
+            nsl = next(row for row in rows if row["symbol_name"] == "NSL")
+            assert tuple(nsl) == (
+                "NSLNISP-EQ", "NSL", "14180", "NSL_EQ", 1, 1
+            )
 
-        nsl = next(row for row in rows if row["symbol_name"] == "NSL")
-        assert tuple(nsl) == (
-            "NSLNISP-EQ", "NSL", "14180", "NSL_EQ", 1, 1
-        )
-
-        stl = next(row for row in rows if row["symbol_name"] == "STLTECH")
-        assert tuple(stl) == (
-            "STLTECH-BE", "STLTECH", "9313", "STLTECH_BE", 1, 1
-        )
-    finally:
-        repo.close()
+            stl = next(
+                row for row in rows if row["symbol_name"] == "STLTECH"
+            )
+            assert tuple(stl) == (
+                "STLTECH-BE", "STLTECH", "9313", "STLTECH_BE", 1, 1
+            )
+        finally:
+            repo.close()
 
 
 def test_daily_scanner_watchlist_status_exclusions():
@@ -3729,6 +4002,24 @@ def test_decision_runner_scope_and_idempotency():
         def __init__(self):
             self.expiry_scopes = []
 
+        def fetch_decision_plans(self, plan_ids=None):
+            selected = set(plans) if plan_ids is None else set(plan_ids)
+            candidates = []
+            for plan_id, plan in plans.items():
+                if plan_id not in selected:
+                    continue
+                candidate = deepcopy(plan)
+                candidate["watchlist_match_count"] = (
+                    1 if candidate["watchlist_status"] else 0
+                )
+                candidate["watchlist_protected"] = (
+                    candidate["watchlist_status"] in {
+                        "APPROVED", "ARCHIVED"
+                    }
+                )
+                candidates.append(candidate)
+            return candidates
+
         def fetch_by_ids(self, plan_ids):
             return [
                 deepcopy(plans[plan_id])
@@ -3805,6 +4096,10 @@ def test_decision_runner_scope_and_idempotency():
         def add(self, **kwargs):
             pass
 
+    class FakeHistoricalRevalidator:
+        def revalidate(self, plan):
+            return {"status": "UNCHANGED", "plan": plan}
+
     decision_calls = []
 
     class FakeEngine:
@@ -3844,6 +4139,7 @@ def test_decision_runner_scope_and_idempotency():
         runner.trade_repo = trade_repo
         runner.settings_repo = object()
         runner.engine = FakeEngine()
+        runner.historical_revalidator = FakeHistoricalRevalidator()
         runner.report = FakeReport()
         runner._closed = False
         runner._generate_reports = lambda _today: None
@@ -3894,9 +4190,52 @@ def test_decision_runner_scope_and_idempotency():
     assert missing_repo.expiry_scopes == []
 
 
+def _load_web_scan_controller_for_tests():
+    if "web.scan_control" in sys.modules:
+        return importlib.import_module(
+            "web.scan_control"
+        ).WebScanController
+
+    from unittest.mock import patch
+
+    workflow_repository = importlib.import_module(
+        "repositories.workflow_run_repository"
+    )
+
+    class MemoryWorkflowRunRepository:
+        def __init__(self):
+            self.scan_days = set()
+
+        def fetch_latest_run(self):
+            return None
+
+        def save_run(self, _run):
+            return None
+
+        def claim_scan_day(self, trading_date, _run_id):
+            if trading_date in self.scan_days:
+                return False
+            self.scan_days.add(trading_date)
+            return True
+
+        def has_scan_for_trading_date(self, trading_date):
+            return trading_date in self.scan_days
+
+        def close(self):
+            return None
+
+    with patch.object(
+        workflow_repository,
+        "WorkflowRunRepository",
+        MemoryWorkflowRunRepository,
+    ):
+        scan_control = importlib.import_module("web.scan_control")
+    return scan_control.WebScanController
+
+
 def test_manual_stage_one_scan_decision_orchestration():
     from unittest.mock import patch
-    from web.scan_control import WebScanController
+    WebScanController = _load_web_scan_controller_for_tests()
 
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "algo.db"
@@ -3942,17 +4281,26 @@ def test_manual_stage_one_scan_decision_orchestration():
                     "rejected": 0,
                     "failed": 0,
                     "ready_trades_created": 1,
+                    "results": [{
+                        "plan_id": 501,
+                        "status": "APPROVED",
+                    }],
                 }
 
+        scan_time = {
+            "now": datetime.fromisoformat("2027-01-01T10:00:00+05:30")
+        }
         controller = WebScanController(
             run_repo=repo,
             scanner_factory=FakeScanner,
             decision_runner_factory=FakeDecisionRunner,
             thread_factory=ImmediateThread,
+            clock=lambda: scan_time["now"],
         )
 
         with patch("core.entry_executor.EntryExecutor.execute") as execute:
             first = controller.start()
+            scan_time["now"] += timedelta(days=1)
             second = controller.start()
         execute.assert_not_called()
         first_run_id = first["run_id"]
@@ -3990,7 +4338,7 @@ def test_manual_stage_one_scan_decision_orchestration():
 
 
 def test_manual_stage_one_decision_retry():
-    from web.scan_control import WebScanController
+    WebScanController = _load_web_scan_controller_for_tests()
 
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "algo.db"
@@ -4027,7 +4375,16 @@ def test_manual_stage_one_decision_retry():
                 assert plan_ids == [501, 502]
                 if calls["decision"] == 1:
                     raise RuntimeError("Injected decision failure")
-                return {"status": "COMPLETED", "approved": 1, "failed": 0}
+                return {
+                    "status": "COMPLETED",
+                    "processed": 2,
+                    "approved": 1,
+                    "failed": 0,
+                    "results": [
+                        {"plan_id": 501, "status": "APPROVED"},
+                        {"plan_id": 502, "status": "HOLD"},
+                    ],
+                }
 
         controller = WebScanController(
             run_repo=repo,
@@ -4069,7 +4426,7 @@ def test_manual_stage_one_decision_retry():
 
 
 def test_manual_stage_one_failure_and_duplicate_clicks():
-    from web.scan_control import WebScanController
+    WebScanController = _load_web_scan_controller_for_tests()
 
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "algo.db"
@@ -4143,7 +4500,7 @@ def test_manual_stage_one_failure_and_duplicate_clicks():
 
 
 def test_manual_stage_one_valid_partial_retry_and_crash_gate():
-    from web.scan_control import WebScanController
+    WebScanController = _load_web_scan_controller_for_tests()
 
     class ImmediateThread:
         def __init__(self, target, args, **kwargs):
@@ -4187,6 +4544,10 @@ def test_manual_stage_one_valid_partial_retry_and_crash_gate():
                         "approved": 1,
                         "failed": 1,
                         "ready_trades_created": 1,
+                        "results": [
+                            {"plan_id": 801, "status": "APPROVED"},
+                            {"plan_id": 802, "status": "FAILED"},
+                        ],
                     }
                 return {
                     "status": "COMPLETED",
@@ -4194,6 +4555,10 @@ def test_manual_stage_one_valid_partial_retry_and_crash_gate():
                     "approved": 2,
                     "failed": 0,
                     "ready_trades_created": 1,
+                    "results": [
+                        {"plan_id": 801, "status": "APPROVED"},
+                        {"plan_id": 802, "status": "APPROVED"},
+                    ],
                 }
 
         controller = WebScanController(
@@ -4255,7 +4620,7 @@ def test_manual_stage_one_valid_partial_retry_and_crash_gate():
 
 
 def test_manual_stage_one_legacy_status_compatibility():
-    from web.scan_control import WebScanController
+    WebScanController = _load_web_scan_controller_for_tests()
 
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "algo.db"
@@ -4273,7 +4638,16 @@ def test_manual_stage_one_legacy_status_compatibility():
 
         class FakeScanner:
             def run(self, progress_callback=None):
-                return {"status": "COMPLETED", "scan_status": "COMPLETED"}
+                if progress_callback:
+                    progress_callback({"processed": 1, "total": 1})
+                return {
+                    "status": "COMPLETED",
+                    "scan_status": "COMPLETED",
+                    "processed": 1,
+                    "total": 1,
+                    "scanned": 0,
+                    "results": [],
+                }
 
         class InspectingDecisionRunner:
             def run(self, plan_ids=None):
@@ -4283,7 +4657,13 @@ def test_manual_stage_one_legacy_status_compatibility():
                     "scan_status": state["scan_status"],
                     "operation_status": state["operation_status"],
                 })
-                return {"status": "COMPLETED"}
+                return {
+                    "status": "COMPLETED",
+                    "processed": 0,
+                    "approved": 0,
+                    "failed": 0,
+                    "results": [],
+                }
 
         controller = WebScanController(
             run_repo=repo,
@@ -4305,7 +4685,7 @@ def test_manual_stage_one_legacy_status_compatibility():
 
 
 def test_manual_stage_one_thread_launch_failures():
-    from web.scan_control import WebScanController
+    WebScanController = _load_web_scan_controller_for_tests()
 
     class ConstructorFailure:
         def __init__(self, *args, **kwargs):
@@ -4358,7 +4738,16 @@ def test_manual_stage_one_thread_launch_failures():
         class CompletedScanner:
             def run(self, progress_callback=None):
                 scanner_calls["count"] += 1
-                return {"status": "COMPLETED", "scan_status": "COMPLETED"}
+                if progress_callback:
+                    progress_callback({"processed": 1, "total": 1})
+                return {
+                    "status": "COMPLETED",
+                    "scan_status": "COMPLETED",
+                    "processed": 1,
+                    "total": 1,
+                    "scanned": 0,
+                    "results": [],
+                }
 
         class FailedDecisionRunner:
             def run(self, plan_ids=None):
@@ -4389,12 +4778,16 @@ def test_workflow_pages_navigation_and_backend_reuse():
     top_items = primary["items"]
     operation = next(item for item in top_items if item["key"] == "operation")
     assert [item["label"] for item in top_items] == [
-        "Dashboard", "Operation", "Trade History", "Order History"
+        "Dashboard", "Operation", "Trade History", "Order History",
+        "Daily Activity",
     ]
     assert [item["label"] for item in operation["items"]] == [
-        "Scanner", "Watchlist & Entry Evaluation", "Trade Monitor"
+        "Scanner", "Watchlist & Entry Evaluation", "Trade Monitor",
+        "Active Trades",
     ]
-    assert operation["keys"] == ["scanner", "watchlist-entry", "trade-monitor"]
+    assert operation["keys"] == [
+        "scanner", "watchlist-entry", "trade-monitor", "active-trades"
+    ]
 
     route_paths = {getattr(route, "path", None) for route in app.routes}
     assert {
@@ -4423,7 +4816,8 @@ def test_workflow_pages_navigation_and_backend_reuse():
     assert "/api/scan/start" in scanner
     assert "/api/scan/status" in scanner
     assert "/api/scan/retry-decisions" in scanner
-    assert 'data.operation_status === "RUNNING"' in scanner
+    assert "data.operation_active === true" in scanner
+    assert "data.daily_scan_available !== true" in scanner
     assert "/api/watchlist/evaluate-entries" in watchlist
     assert "Clean Expired Records" in watchlist
     assert "Confirm Cleanup" in watchlist
@@ -4446,8 +4840,8 @@ def test_dashboard_uses_repository_counts():
         def fetch_all(self):
             return [
                 {"symbol": "AAA", "status": "WATCH"},
-                {"symbol": "BBB", "status": "ARCHIVED"},
-                {"symbol": "CCC", "status": "WAITING"},
+                {"symbol": "BBB", "status": "APPROVED"},
+                {"symbol": "CCC", "status": "ARCHIVED"},
             ]
 
         def close(self):
@@ -4773,6 +5167,7 @@ def _make_ready_monitor_fixture(
             avg_price,
             complete=False,
             failed=False,
+            execution_time=None,
         ):
             if self.trade["status"] not in {
                 "ENTRY_IN_PROGRESS", "PARTIAL", "OPEN", "INVALID"
@@ -4946,7 +5341,10 @@ def test_ready_trade_monitor_price_boundaries():
         (102.01, "WAITING", "READY", 0),
     )
 
-    with patch.object(trading_config, "PAPER_TRADE", True):
+    with patch.object(trading_config, "PAPER_TRADE", True), patch(
+        "core.ready_trade_monitor.is_market_open",
+        return_value=True,
+    ):
         for ltp, expected_result, expected_trade_status, order_count in cases:
             monitor, trade_repo, order_repo, settings_repo = (
                 _make_ready_monitor_fixture(ltp=ltp)
@@ -5001,7 +5399,10 @@ def test_ready_trade_monitor_invalid_quote_and_plan():
         },
     )
 
-    with patch.object(trading_config, "PAPER_TRADE", True):
+    with patch.object(trading_config, "PAPER_TRADE", True), patch(
+        "core.ready_trade_monitor.is_market_open",
+        return_value=True,
+    ):
         for scenario in scenarios:
             monitor, trade_repo, order_repo, _ = (
                 _make_ready_monitor_fixture(**scenario["kwargs"])
@@ -5063,7 +5464,10 @@ def test_ready_trade_monitor_order_recovery():
         "paper_fill_price": 100.75,
     }
 
-    with patch.object(trading_config, "PAPER_TRADE", True):
+    with patch.object(trading_config, "PAPER_TRADE", True), patch(
+        "core.ready_trade_monitor.is_market_open",
+        return_value=True,
+    ):
         monitor, trade_repo, order_repo, settings_repo = (
             _make_ready_monitor_fixture(
                 existing_orders=[persisted_order],
@@ -5137,7 +5541,10 @@ def test_ready_trade_monitor_repeated_cycle_and_active_exclusion():
 
     import config.trading_config as trading_config
 
-    with patch.object(trading_config, "PAPER_TRADE", True):
+    with patch.object(trading_config, "PAPER_TRADE", True), patch(
+        "core.ready_trade_monitor.is_market_open",
+        return_value=True,
+    ):
         monitor, trade_repo, order_repo, _ = (
             _make_ready_monitor_fixture(ltp=100)
         )
@@ -5495,7 +5902,12 @@ def test_watchlist_entry_evaluation():
             self.calls = []
             self.order_repo = order_repo
 
-        def execute(self, trade_id, paper_fill_price=None):
+        def execute(
+            self,
+            trade_id,
+            paper_fill_price=None,
+            paper_only=False,
+        ):
             self.calls.append((trade_id, paper_fill_price))
             self.order_repo.orders.append({
                 "id": 701,
@@ -5976,6 +6388,8 @@ def test_duplicate_paper_entry_fill_sqlite():
                 position_value REAL,
                 risk_amount REAL,
                 status TEXT,
+                first_entry_time TEXT,
+                entry_day TEXT,
                 updated_at TEXT
             )
         """)
@@ -6093,6 +6507,8 @@ def _run_watchlist_recovery_after_accounting_failure(failure_stage):
                 position_value REAL,
                 risk_amount REAL,
                 status TEXT,
+                first_entry_time TEXT,
+                entry_day TEXT,
                 updated_at TEXT
             )
         """)
@@ -7044,7 +7460,7 @@ def _run_paper_full_exit_recovery(failure_stage):
         """).fetchone()[0]
         conn.close()
 
-        assert trade == ("EXITED", 0, 5, 100, 600)
+        assert trade == ("EXITED", 0, 0, 100, 600)
         assert capital == 9600
         assert order == (811, "FILLED", 5, 120)
         assert trade_fill_count == 1
@@ -7267,6 +7683,7 @@ def test_paper_orphan_exit_blocks_creation_until_resolved():
         patch.object(scheduler_module, "TradeFinalizer", return_value=FakeRepository()),
         patch.object(scheduler_module, "OrderReconciler", side_effect=reconciler_factory),
         patch.object(scheduler_module, "NSEQuoteProvider"),
+        patch.object(scheduler_module, "is_market_open", return_value=True),
         patch.object(scheduler_module, "TrailingStopManager"),
         patch.object(scheduler_module, "TradeMonitor", return_value=monitor),
         patch.object(scheduler_module, "ExitExecutor", return_value=executor),
@@ -7315,6 +7732,8 @@ def test_apply_entry_fill_sqlite():
                 position_value REAL,
                 risk_amount REAL,
                 status TEXT,
+                first_entry_time TEXT,
+                entry_day TEXT,
                 updated_at TEXT
             )
         """)
@@ -7614,7 +8033,7 @@ def test_trade_monitor_trailing_integration():
             "entry": 250,
             "sl": 240,
             "trailing_sl": 245,
-            "target": 280,
+            "target": 350,
             "qty": 5,
             "remaining_qty": 5,
             "hold_mode": "RUNNER",
@@ -7646,7 +8065,7 @@ def test_trade_monitor_trailing_integration():
             "entry": 250,
             "sl": 260,
             "trailing_sl": 255,
-            "target": 220,
+            "target": 150,
             "qty": 5,
             "remaining_qty": 5,
             "hold_mode": "RUNNER",
@@ -7926,6 +8345,7 @@ def test_paper_monitoring_orchestration():
             qty,
             reason,
             paper_fill_price=None,
+            action_type=None,
         ):
             self.partial_calls.append((trade_id, qty, reason))
             return {
@@ -8036,6 +8456,8 @@ def test_paper_monitoring_orchestration():
                          return_value=exit_executor),
             patch.object(scheduler_module, "OrderReconciler",
                          FakeReconciler),
+            patch.object(scheduler_module, "is_market_open",
+                         return_value=True),
         ):
             result = (
                 scheduler_module.TradeScheduler
@@ -9064,6 +9486,303 @@ def test_watchlist_cleanup_protects_unreconciled_entry_fill():
         "reason": "A pending or unresolved order exists.",
     }]
 
+def test_historical_plan_revalidation_outcomes():
+    from datetime import date, timedelta
+
+    from core.historical_plan_revalidator import HistoricalPlanRevalidator
+    from core.scan_result_builder import ScanResultBuilder
+    from core.confidence_scorer import ConfidenceScorer
+    from core.market_data_processor import MarketDataProcessor
+
+    class FakeTradeRepo:
+        def __init__(self, linked=None):
+            self.linked = linked
+            self.calls = []
+
+        def fetch_by_swing_plan_id(self, plan_id):
+            self.calls.append(plan_id)
+            return self.linked
+
+    class FakePlanRepo:
+        def __init__(self, refresh_result=True):
+            self.refresh_result = refresh_result
+            self.refresh_calls = []
+
+        def refresh_watch_plan(self, **kwargs):
+            self.refresh_calls.append(kwargs)
+            return self.refresh_result
+
+    class FakeProcessor:
+        def __init__(self, candles=None, error=None):
+            self.candles = candles or []
+            self.error = error
+            self.calls = []
+
+        def fetch_daily_candles(self, stock):
+            self.calls.append(stock)
+            if self.error:
+                raise self.error
+            return self.candles
+
+    class FakeIndicatorCalculator:
+        def calculate(self, candles):
+            return {
+                "htf_trend": True,
+                "location": True,
+                "rsi_confirmation": True,
+                "volume_confirmation": True,
+            }
+
+    class FixedBuilder:
+        def __init__(self, result):
+            self.result = result
+            self.received_candles = None
+
+        def build(self, symbol, candles, indicators):
+            self.received_candles = candles
+            return self.result
+
+    def make_plan():
+        return {
+            "id": 101,
+            "symbol": "TEST-EQ",
+            "watchlist_status": "WATCH",
+            "watchlist_match_count": 1,
+            "entry": 150.0,
+            "sl": 145.0,
+            "target1": 160.0,
+            "rr": 2.0,
+            "atr": 2.5,
+            "confidence": 8,
+            "score": 8,
+        }
+
+    def make_result(**overrides):
+        result = {
+            "entry": 150.0,
+            "sl": 145.0,
+            "target1": 160.0,
+            "rr": 2.0,
+            "atr": 2.5,
+            "confidence": 8,
+            "score": 8,
+        }
+        result.update(overrides)
+        return result
+
+    def make_revalidator(
+        plan_repo=None,
+        processor=None,
+        builder=None,
+        trade_repo=None,
+        today=None,
+    ):
+        return HistoricalPlanRevalidator(
+            plan_repo=plan_repo or FakePlanRepo(),
+            trade_repo=trade_repo or FakeTradeRepo(),
+            market_data_processor=processor or FakeProcessor(
+                candles=[{"timestamp": "2026-12-30"}]
+            ),
+            result_builder=builder or FixedBuilder(make_result()),
+            indicator_calculator=FakeIndicatorCalculator(),
+            today=today or date(2026, 12, 31),
+        )
+
+    # V01: Unchanged plan must not trigger a repository refresh.
+    repo = FakePlanRepo()
+    result = make_revalidator(plan_repo=repo).revalidate(make_plan())
+
+    assert result["status"] == "VALID_UNCHANGED"
+    assert repo.refresh_calls == []
+
+    # V02: Changed setup must refresh the same plan ID.
+    repo = FakePlanRepo()
+    changed = make_result(entry=151.0, confidence=9, score=9)
+
+    result = make_revalidator(
+        plan_repo=repo,
+        builder=FixedBuilder(changed),
+    ).revalidate(make_plan())
+
+    assert result["status"] == "VALID_REFRESHED"
+    assert len(repo.refresh_calls) == 1
+    assert repo.refresh_calls[0]["plan_id"] == 101
+    assert repo.refresh_calls[0]["updates"]["entry"] == 151.0
+    assert repo.refresh_calls[0]["updates"]["score"] == 9
+
+    # V03: Entry planner returning no plan must be rejected.
+    class NoPlanPlanner:
+        def create_plan(self, symbol, candles, indicators):
+            return None
+
+    builder = ScanResultBuilder(
+        confidence_scorer=ConfidenceScorer(),
+        entry_planner=NoPlanPlanner(),
+    )
+
+    result = builder.build(
+        "TEST-EQ",
+        [{"timestamp": "2026-12-30"}],
+        {
+            "htf_trend": True,
+            "location": True,
+            "rsi_confirmation": True,
+            "volume_confirmation": True,
+        },
+    )
+
+    assert result is None
+
+    # V04: Confidence below 5 must be rejected by the real scorer/builder.
+    class LowConfidencePlanner:
+        def create_plan(self, symbol, candles, indicators):
+            return {
+                "entry": 150.0,
+                "sl": 145.0,
+                "target1": 160.0,
+                "rr": 1.0,
+                "atr": 2.5,
+            }
+
+    builder = ScanResultBuilder(
+        confidence_scorer=ConfidenceScorer(),
+        entry_planner=LowConfidencePlanner(),
+    )
+
+    result = builder.build(
+        "TEST-EQ",
+        [{"timestamp": "2026-12-30"}],
+        {
+            "htf_trend": True,
+            "location": False,
+            "rsi_confirmation": False,
+            "volume_confirmation": False,
+        },
+    )
+
+    assert ConfidenceScorer().calculate_confidence(
+        htf_trend=True,
+        location=False,
+        rsi=False,
+        volume=False,
+        risk_reward=False,
+    ) == 3
+    assert result is None
+
+    # V05: Provider failure must produce retryable HOLD.
+    processor = FakeProcessor(error=RuntimeError("Provider unavailable"))
+
+    result = make_revalidator(processor=processor).revalidate(make_plan())
+
+    assert result["status"] == "HOLD"
+    assert "retryable" in result["reason"].lower()
+
+    # V06: Current-day and future candles must be excluded.
+    processor = FakeProcessor(candles=[
+        {"timestamp": "2026-12-30", "close": 150},
+        {"timestamp": "2026-12-31", "close": 151},
+        {"timestamp": "2027-01-01", "close": 152},
+    ])
+    builder = FixedBuilder(make_result())
+
+    result = make_revalidator(
+        processor=processor,
+        builder=builder,
+        today=date(2026, 12, 31),
+    ).revalidate(make_plan())
+
+    assert result["status"] == "VALID_UNCHANGED"
+    assert [c["timestamp"] for c in builder.received_candles] == [
+        "2026-12-30"
+    ]
+
+    # V07: No maximum historical-age policy is currently implemented.
+    # This scenario is intentionally not marked PASS.
+
+    # V08: Invalid OHLCV rows are rejected and duplicate dates deduplicated.
+    class FakeProvider:
+        def get_daily_candles(self, **kwargs):
+            start = date(2025, 1, 1)
+            rows = []
+
+            for offset in range(200):
+                candle_date = start + timedelta(days=offset)
+                rows.append({
+                    "date": candle_date.isoformat(),
+                    "open": 100,
+                    "high": 105,
+                    "low": 95,
+                    "close": 102,
+                    "volume": 1000,
+                })
+
+            # Invalid high/low relationship.
+            rows.append({
+                "date": "2025-08-01",
+                "open": 100,
+                "high": 90,
+                "low": 95,
+                "close": 102,
+                "volume": 1000,
+            })
+
+            # Duplicate date; this later row should win.
+            rows.append({
+                "date": "2025-07-19",
+                "open": 100,
+                "high": 1000,
+                "low": 95,
+                "close": 999,
+                "volume": 1000,
+            })
+
+            return rows
+
+    processor = MarketDataProcessor(
+        market_data_provider=FakeProvider(),
+        symbol_resolver=None,
+    )
+
+    candles = processor.fetch_daily_candles({"symbol": "TEST-EQ"})
+
+    assert len(candles) == 200
+    duplicate = next(
+        candle for candle in candles
+        if candle["timestamp"] == "2025-07-19"
+    )
+    assert duplicate["close"] == 999
+
+    assert MarketDataProcessor._normalize_candle({
+        "date": "2025-01-01",
+        "open": 100,
+        "high": 90,
+        "low": 95,
+        "close": 102,
+        "volume": 1000,
+    }) is None
+
+    # V09: Missing exact Watchlist association must HOLD before fetching.
+    processor = FakeProcessor(candles=[{"timestamp": "2026-12-30"}])
+    plan = make_plan()
+    plan["watchlist_match_count"] = 0
+
+    result = make_revalidator(processor=processor).revalidate(plan)
+
+    assert result["status"] == "HOLD"
+    assert processor.calls == []
+
+    # V10: Ambiguous exact association must HOLD before fetching.
+    processor = FakeProcessor(candles=[{"timestamp": "2026-12-30"}])
+    plan = make_plan()
+    plan["watchlist_match_count"] = 2
+
+    result = make_revalidator(processor=processor).revalidate(plan)
+
+    assert result["status"] == "HOLD"
+    assert processor.calls == []
+
+    print("Historical revalidation V01-V06 and V08-V10 passed.")
+    print("V07 remains untested: maximum historical-age policy is undefined.")
 
 if __name__ == "__main__":
     main()

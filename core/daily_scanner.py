@@ -351,7 +351,7 @@ class DailyScanner:
             self._normalize_symbol(row["symbol"])
             for row in watchlist_rows
             if str(row.get("status") or "").strip().upper()
-            in {"WATCH", "APPROVED", "ARCHIVED"}
+            in {"WATCH", "APPROVED"}
         }
 
         logger.info(
@@ -704,6 +704,7 @@ class DailyScanner:
                         strategy=result["strategy"],
                         bias=result["bias"],
                         score=result["score"],
+                        swing_plan_id=plan_id,
                     )
 
                     logger.info(

@@ -1,0 +1,97 @@
+## feature/workflow-safety-review-active-trades-pnl...origin/feature/workflow-safety-review-active-trades-pnl
+ M config/broker_config.py
+ M config/email_config.py
+ M config/trading_config.py
+ M core/daily_scanner.py
+ M core/decision_runner.py
+ M core/entry_executor.py
+ M core/exit_executor.py
+ M core/market_data_processor.py
+ M core/order_reconciler.py
+ M core/ready_trade_monitor.py
+ M core/trade_finalizer.py
+ M core/trade_monitor.py
+ M core/trade_scheduler.py
+ M core/trailing_stop_manager.py
+ D logs/trade_made_easy.log.1
+ M providers/angel_client.py
+ M providers/symbol_resolver.py
+ D reports/architecture/simplified_workflow_gap_analysis.md
+ D reports/output/2026-12-25/daily_scan_10-55-12.csv
+ D reports/output/2026-12-25/daily_scan_10-55-12.pdf
+ D reports/output/2026-12-25/daily_scan_10-56-45.csv
+ D reports/output/2026-12-25/daily_scan_10-56-45.pdf
+ D reports/output/2026-12-25/daily_scan_11-05-13.csv
+ D reports/output/2026-12-25/daily_scan_11-05-13.pdf
+ D reports/output/2026-12-25/daily_scan_12-03-38.csv
+ D reports/output/2026-12-25/daily_scan_12-03-38.pdf
+ D reports/output/2026-12-25/daily_scan_17-35-29.csv
+ D reports/output/2026-12-25/daily_scan_17-35-29.pdf
+ D reports/output/2026-12-25/daily_scan_17-35-57.csv
+ D reports/output/2026-12-25/daily_scan_17-35-57.pdf
+ D reports/output/2026-12-25/daily_scan_18-00-09.csv
+ D reports/output/2026-12-25/daily_scan_18-00-09.pdf
+ D reports/output/2026-12-25/daily_scan_18-01-33.csv
+ D reports/output/2026-12-25/daily_scan_18-01-33.pdf
+ D reports/output/2026-12-25/daily_scan_18-01-34.csv
+ D reports/output/2026-12-25/daily_scan_18-01-34.pdf
+ D reports/output/2026-12-25/daily_scan_19-05-26.csv
+ D reports/output/2026-12-25/daily_scan_19-05-26.pdf
+ D reports/output/2026-12-25/daily_scan_19-06-11.csv
+ D reports/output/2026-12-25/daily_scan_19-06-11.pdf
+ D reports/output/2026-12-25/daily_scan_22-09-16.csv
+ D reports/output/2026-12-25/daily_scan_22-09-16.pdf
+ D reports/output/2026-12-25/daily_scan_22-11-02.csv
+ D reports/output/2026-12-25/daily_scan_22-11-02.pdf
+ D reports/output/2026-12-25/daily_scan_22-36-43.csv
+ D reports/output/2026-12-25/daily_scan_22-36-43.pdf
+ D reports/output/2026-12-25/daily_scan_22-40-33.csv
+ D reports/output/2026-12-25/daily_scan_22-40-33.pdf
+ D reports/output/2026-12-25/daily_scan_22-44-25.csv
+ D reports/output/2026-12-25/daily_scan_22-44-25.pdf
+ D reports/output/2026-12-26/daily_scan_00-02-41.csv
+ D reports/output/2026-12-26/daily_scan_00-02-41.pdf
+ D reports/output/2026-12-26/daily_scan_00-04-46.csv
+ D reports/output/2026-12-26/daily_scan_00-04-46.pdf
+ D reports/output/watchlist_snapshot.txt
+ M repositories/order_repository.py
+ M repositories/stock_repository.py
+ M repositories/swing_plan_repository.py
+ M repositories/trade_repository.py
+ M repositories/watchlist_repository.py
+ M repositories/watchlist_schema.py
+ M repositories/web_read_repository.py
+ M repositories/workflow_run_repository.py
+ M run_web.bat
+ M testpy/run_all_checks.py
+ M utils/logger.py
+ M web/main.py
+ M web/scan_control.py
+ M web/static/style.css
+ M web/templates/active_trades.html
+ M web/templates/broker_config.html
+ M web/templates/data_table.html
+ M web/templates/scanner.html
+?? config/indicator_helper.json
+?? core/historical_plan_revalidator.py
+?? core/missed_entry_tracker.py
+?? git_info.txt
+?? git_sync_status.txt
+?? providers/angel_historical_data_provider.py
+?? remotes.txt
+?? reports/output/2027-01-01/
+?? reports/output/angel_one_historical_data_20270101_222619.json
+?? reports/output/angel_one_historical_data_20270101_223146.json
+?? reports/output/angel_one_historical_data_20270101_224927.json
+?? reports/output/angel_one_historical_data_20270101_225206.json
+?? reports/output/angel_one_historical_data_validation.txt
+?? reports/output/final_application_validation_report.txt
+?? reports/output/final_capital_protection_complete_validation.txt
+?? reports/output/initial_scanner_and_angel_historical_integration.txt
+?? repositories/missed_entry_repository.py
+?? scripts/
+?? tests/test_advanced_position_management_regression.py
+?? tests/test_angel_historical_data_integration.py
+?? tests/test_angel_historical_data_provider.py
+?? tests/test_initial_scanner_visibility.py
+?? web/templates/daily_activity.html

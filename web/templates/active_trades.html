@@ -48,14 +48,14 @@
 
         <div class="panel">
             <small>Available Capital</small>
-            <h2 style="color: #16a34a;">
+            <h2 class="capital-available">
                 ₹{{ "%.2f"|format(available_capital|float) }}
             </h2>
         </div>
 
         <div class="panel">
             <small>Used Capital</small>
-            <h2 style="color: #2563eb;">
+           <h2 class="capital-used">
                 ₹{{ "%.2f"|format(used_capital|float) }}
             </h2>
         </div>
@@ -81,9 +81,7 @@
         <div class="panel">
             <small>Total Realised P&amp;L</small>
 
-            <h2 style="
-                color: {% if total_realized_pnl > 0 %}#16a34a{% elif total_realized_pnl < 0 %}#dc2626{% else %}#64748b{% endif %};
-            ">
+            <h2 class="{% if total_realized_pnl > 0 %}pnl-positive{% elif total_realized_pnl < 0 %}pnl-negative{% else %}pnl-neutral{% endif %}">
                 ₹{{ "%.2f"|format(total_realized_pnl|float) }}
             </h2>
         </div>
@@ -91,9 +89,7 @@
         <div class="panel">
             <small>Total Unrealised P&amp;L</small>
 
-            <h2 style="
-                color: {% if total_unrealized_pnl > 0 %}#16a34a{% elif total_unrealized_pnl < 0 %}#dc2626{% else %}#64748b{% endif %};
-            ">
+            <h2 class="{% if total_unrealized_pnl > 0 %}pnl-positive{% elif total_unrealized_pnl < 0 %}pnl-negative{% else %}pnl-neutral{% endif %}">
                 ₹{{ "%.2f"|format(total_unrealized_pnl|float) }}
             </h2>
         </div>
@@ -102,13 +98,11 @@
             <small>Consolidated Net P&amp;L</small>
 
             {% if total_net_pnl is not none %}
-                <h2 style="
-                    color: {% if total_net_pnl > 0 %}#16a34a{% elif total_net_pnl < 0 %}#dc2626{% else %}#64748b{% endif %};
-                ">
+                <h2 class="{% if total_net_pnl > 0 %}pnl-positive{% elif total_net_pnl < 0 %}pnl-negative{% else %}pnl-neutral{% endif %}">
                     ₹{{ "%.2f"|format(total_net_pnl|float) }}
                 </h2>
             {% else %}
-                <h2 style="color: #64748b;">
+                <h2 class="pnl-neutral">
                     N/A
                 </h2>
             {% endif %}
@@ -197,16 +191,13 @@
                                     "realized_pnl",
                                     "total_pnl"
                                 ] %}
-
+                                                                
                                     {% set value = row.get(column) %}
-
+                                                                
                                     {% if value is none %}
-                                        <span style="color: #64748b;">N/A</span>
+                                        <span class="pnl-neutral">N/A</span>
                                     {% else %}
-                                        <span style="
-                                            font-weight: 600;
-                                            color: {% if value > 0 %}#16a34a{% elif value < 0 %}#dc2626{% else %}#64748b{% endif %};
-                                        ">
+                                        <span class="{% if value > 0 %}pnl-positive{% elif value < 0 %}pnl-negative{% else %}pnl-neutral{% endif %}">
                                             ₹{{ "%.2f"|format(value|float) }}
                                         </span>
                                     {% endif %}

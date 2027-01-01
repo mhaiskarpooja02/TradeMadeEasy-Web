@@ -1,24 +1,32 @@
-
+```bat
 @echo off
 setlocal
 
 cd /d "%~dp0"
 
-if not exist logs mkdir logs
+REM Get today's date using Windows local time
+for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd"') do set "LOG_DATE=%%i"
 
-for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "STAMP=%%i"
+REM Create date-wise log directory
+set "DAILY_LOG_DIR=%CD%\logs\%LOG_DATE%"
 
-set "LOG_FILE=%CD%\logs\server_%STAMP%.log"
+if not exist "%DAILY_LOG_DIR%" mkdir "%DAILY_LOG_DIR%"
+
+REM Centralized daily server log
+set "LOG_FILE=%DAILY_LOG_DIR%\server.log"
 
 echo ==================================================
 echo TradeMadeEasy - Starting Web Application
-echo Log file: %LOG_FILE%
+echo Date: %LOG_DATE%
+echo Server Log: %LOG_FILE%
 echo ==================================================
 
-py -m uvicorn web.main:app --host 127.0.0.1 --port 8000 --access-log --log-level info 2>&1 | powershell -NoProfile -Command "$input | Tee-Object -FilePath '%LOG_FILE%'"
+REM Append Uvicorn console output to today's server.log
+py -m uvicorn web.main:app --host 127.0.0.1 --port 8000 --access-log --log-level info 2>&1 | powershell -NoProfile -Command "$input | Tee-Object -FilePath '%LOG_FILE%' -Append"
 
 echo.
 echo Server stopped. Check the log file if errors occurred.
 echo %LOG_FILE%
 
 pause
+```

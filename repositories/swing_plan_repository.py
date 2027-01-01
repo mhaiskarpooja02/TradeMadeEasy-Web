@@ -80,6 +80,21 @@ class SwingPlanRepository:
                 "SWING PLAN REPOSITORY | ATR column added"
             )
 
+        with self.connection:
+            self.connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS swing_plan_revalidation_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    old_values TEXT NOT NULL,
+                    new_values TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+
     def save_plan(self, plan):
         symbol = str(plan.get("symbol", "")).strip().upper()
 
@@ -152,7 +167,18 @@ class SwingPlanRepository:
                     SELECT id, status
                     FROM swing_trade_plans
                     WHERE symbol = ?
-                    AND status IN ('PLANNED', 'HOLD', 'APPROVED', 'TRIGGERED')
+                    AND status IN ('PLANNED', 'HOLD')
+                    AND (
+                        expiry_date IS NULL
+                        OR expiry_date >= date('now', 'localtime')
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM tradefriend_watchlist archived_watchlist
+                        WHERE archived_watchlist.swing_plan_id = swing_trade_plans.id
+                          AND UPPER(COALESCE(archived_watchlist.status, ''))
+                              = 'ARCHIVED'
+                    )
                     ORDER BY id DESC
                     LIMIT 1
                     """,
@@ -160,16 +186,6 @@ class SwingPlanRepository:
                 ).fetchone()
 
                 if existing:
-                    if existing["status"] not in self.REFRESHABLE_STATUSES:
-                        logger.info(
-                            "SWING PLAN REPOSITORY | Existing plan protected | "
-                            "Symbol=%s | Plan ID=%s | Status=%s",
-                            symbol,
-                            existing["id"],
-                            existing["status"],
-                        )
-                        return existing["id"]
-
                     assignments = ", ".join(
                         f"{field} = ?" for field in fields
                     )
@@ -256,21 +272,22 @@ class SwingPlanRepository:
                 COALESCE(w.score, 0) AS confidence,
                 w.status AS watchlist_status
             FROM swing_trade_plans p
-            LEFT JOIN tradefriend_watchlist w
-                ON UPPER(w.symbol) = UPPER(p.symbol)
+            JOIN tradefriend_watchlist w
+                ON UPPER(TRIM(w.symbol)) = UPPER(TRIM(p.symbol))
             WHERE p.status IN (?, ?)
               AND UPPER(COALESCE(w.status, '')) != 'ARCHIVED'
             ORDER BY p.created_on DESC
             """,
             self.REFRESHABLE_STATUSES,
         ).fetchall()
-
+    
         logger.info(
             "SWING PLAN REPOSITORY | Active plans fetched | Count=%s",
             len(rows),
         )
-
+    
         return [dict(row) for row in rows]
+
 
     def fetch_decision_plans(self, plan_ids=None):
         parameters = []
@@ -279,9 +296,9 @@ class SwingPlanRepository:
                 "p.status IN (?, ?, ?, ?) "
                 "AND NOT EXISTS ("
                 "SELECT 1 FROM tradefriend_watchlist protected_w "
-                "WHERE UPPER(protected_w.symbol) = UPPER(p.symbol) "
+                "WHERE protected_w.swing_plan_id = p.id "
                 "AND UPPER(COALESCE(protected_w.status, '')) "
-                "IN ('APPROVED', 'ARCHIVED'))"
+                "= 'APPROVED')"
             )
             parameters.extend(self.DECISION_PLAN_STATUSES)
         else:
@@ -315,33 +332,33 @@ class SwingPlanRepository:
                 COALESCE((
                     SELECT w.score
                     FROM tradefriend_watchlist w
-                    WHERE UPPER(w.symbol) = UPPER(p.symbol)
-                    ORDER BY w.rowid
+                    WHERE w.swing_plan_id = p.id
+                    ORDER BY w.id DESC
                     LIMIT 1
                 ), 0) AS confidence,
                 (
                     SELECT w.status
                     FROM tradefriend_watchlist w
-                    WHERE UPPER(w.symbol) = UPPER(p.symbol)
-                    ORDER BY w.rowid
+                    WHERE w.swing_plan_id = p.id
+                    ORDER BY w.id DESC
                     LIMIT 1
                 ) AS watchlist_status,
                 (
                     SELECT w.decision_reason
                     FROM tradefriend_watchlist w
-                    WHERE UPPER(w.symbol) = UPPER(p.symbol)
-                    ORDER BY w.rowid
+                    WHERE w.swing_plan_id = p.id
+                    ORDER BY w.id DESC
                     LIMIT 1
                 ) AS watchlist_decision_reason,
                 (
                     SELECT COUNT(*)
                     FROM tradefriend_watchlist w
-                    WHERE UPPER(w.symbol) = UPPER(p.symbol)
+                    WHERE w.swing_plan_id = p.id
                 ) AS watchlist_match_count,
                 EXISTS (
                     SELECT 1
                     FROM tradefriend_watchlist protected_w
-                    WHERE UPPER(protected_w.symbol) = UPPER(p.symbol)
+                    WHERE protected_w.swing_plan_id = p.id
                       AND UPPER(COALESCE(protected_w.status, ''))
                           IN ('APPROVED', 'ARCHIVED')
                 ) AS watchlist_protected
@@ -386,7 +403,7 @@ class SwingPlanRepository:
                 w.decision_reason AS watchlist_decision_reason
             FROM swing_trade_plans p
             LEFT JOIN tradefriend_watchlist w
-                ON UPPER(w.symbol) = UPPER(p.symbol)
+                ON w.swing_plan_id = p.id
             WHERE p.id IN ({placeholders})
             ORDER BY p.id
             """,
@@ -403,8 +420,8 @@ class SwingPlanRepository:
             """
             SELECT p.*
             FROM swing_trade_plans p
-            LEFT JOIN tradefriend_watchlist w
-                ON UPPER(w.symbol) = UPPER(p.symbol)
+            JOIN tradefriend_watchlist w
+                ON w.swing_plan_id = p.id
             WHERE UPPER(p.symbol) = ?
               AND p.status IN (
                   'PLANNED', 'HOLD', 'APPROVED', 'TRIGGERED'
@@ -587,11 +604,13 @@ class SwingPlanRepository:
 
             watchlist = self.connection.execute(
                 """
-                SELECT status
+                SELECT id, status, swing_plan_id
                 FROM tradefriend_watchlist
-                WHERE UPPER(symbol) = ?
+                WHERE swing_plan_id = ?
+                ORDER BY id DESC
+                LIMIT 1
                 """,
-                (normalized_symbol,),
+                (plan_id,),
             ).fetchone()
             current_watchlist_status = (
                 str(watchlist["status"] or "").strip().upper()
@@ -605,7 +624,7 @@ class SwingPlanRepository:
                 )
             if current_watchlist_status == "APPROVED":
                 if current_status == "APPROVED" and status == "APPROVED":
-                    self.connection.rollback()
+                    self.connection.commit()
                     return True
                 self.connection.rollback()
                 return False
@@ -619,6 +638,7 @@ class SwingPlanRepository:
                 """
                 UPDATE tradefriend_watchlist
                 SET status = ?,
+                    swing_plan_id = ?,
                     decision_reason = ?,
                     decision_at = CASE
                     WHEN UPPER(COALESCE(status, '')) = ?
@@ -627,15 +647,16 @@ class SwingPlanRepository:
                         THEN decision_at
                         ELSE CURRENT_TIMESTAMP
                     END
-                WHERE UPPER(symbol) = ?
+                WHERE id = ?
                   AND UPPER(COALESCE(status, '')) != 'ARCHIVED'
                 """,
                 (
                     watchlist_status,
+                    plan_id,
                     decision_reason,
                     watchlist_status,
                     decision_reason,
-                    normalized_symbol,
+                    watchlist["id"],
                 ),
             )
             self.connection.commit()
@@ -667,132 +688,92 @@ class SwingPlanRepository:
         return cursor.rowcount > 0
 
     def expire_old_plans(self, today, plan_ids=None):
-        if plan_ids is None:
-            update_query = f"""
-                UPDATE {self.TABLE}
-                SET status = 'EXPIRED'
-                WHERE status IN ('PLANNED', 'HOLD', 'APPROVED')
-                  AND expiry_date IS NOT NULL
-                  AND expiry_date < ?
-            """
-            update_parameters = (today,)
-            scope_clause = ""
-            scope_parameters = ()
-            watchlist_expiry_filter = (
-                "UPPER(COALESCE(w.status, '')) IN ('WATCH', 'APPROVED')"
-            )
-            watchlist_update_filter = (
-                "UPPER(COALESCE(status, '')) IN ('WATCH', 'APPROVED')"
-            )
-        else:
+        normalized_ids = None
+        if plan_ids is not None:
             normalized_ids = tuple(dict.fromkeys(int(value) for value in plan_ids))
             if not normalized_ids:
                 return 0
+
+        scope_clause = ""
+        scope_parameters = ()
+        if normalized_ids is not None:
             placeholders = ",".join("?" for _ in normalized_ids)
-            update_query = f"""
-                UPDATE {self.TABLE}
-                SET status = 'EXPIRED'
-                WHERE status IN ('PLANNED', 'HOLD')
-                  AND expiry_date IS NOT NULL
-                  AND expiry_date < ?
-                  AND id IN ({placeholders})
-                  AND EXISTS (
-                      SELECT 1
-                      FROM tradefriend_watchlist current_watchlist
-                      WHERE UPPER(current_watchlist.symbol) =
-                            UPPER({self.TABLE}.symbol)
-                        AND UPPER(COALESCE(current_watchlist.status, ''))
-                            = 'WATCH'
-                  )
-            """
-            update_parameters = (today, *normalized_ids)
-            scope_clause = f"AND p.id IN ({placeholders})"
+            scope_clause = f"AND id IN ({placeholders})"
             scope_parameters = normalized_ids
-            watchlist_expiry_filter = (
-                "UPPER(COALESCE(w.status, '')) = 'WATCH'"
-            )
-            watchlist_update_filter = (
-                "UPPER(COALESCE(status, '')) = 'WATCH'"
-            )
 
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            cursor = self.connection.execute(
-                update_query,
-                update_parameters,
-            )
-            newly_expired = cursor.rowcount
-
-            expired_watchlist_rows = self.connection.execute(
+            expiring_rows = self.connection.execute(
                 f"""
-                SELECT p.symbol, p.expiry_date
-                FROM {self.TABLE} p
-                JOIN tradefriend_watchlist w
-                  ON UPPER(w.symbol) = UPPER(p.symbol)
-                WHERE p.status = 'EXPIRED'
-                  AND p.expiry_date IS NOT NULL
-                  AND p.expiry_date < ?
-                  AND {watchlist_expiry_filter}
+                SELECT id, expiry_date
+                FROM {self.TABLE}
+                WHERE status IN ('PLANNED', 'HOLD', 'APPROVED')
+                  AND expiry_date IS NOT NULL
+                  AND expiry_date < ?
                   {scope_clause}
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM {self.TABLE} current_plan
-                      WHERE UPPER(current_plan.symbol) = UPPER(p.symbol)
-                        AND current_plan.id > p.id
-                        AND current_plan.status IN (
-                            'PLANNED', 'HOLD', 'APPROVED', 'TRIGGERED'
-                        )
-                        AND (
-                            current_plan.expiry_date IS NULL
-                            OR current_plan.expiry_date >= ?
-                        )
-                  )
-                ORDER BY UPPER(p.symbol), p.id
+                ORDER BY id
                 """,
-                (today, *scope_parameters, today),
+                (today, *scope_parameters),
             ).fetchall()
 
-            latest_expired_by_symbol = {}
-            for row in expired_watchlist_rows:
-                latest_expired_by_symbol[
-                    str(row["symbol"] or "").strip().upper()
-                ] = row["expiry_date"]
+            stale_approval_rows = self.connection.execute(
+                f"""
+                SELECT id, expiry_date
+                FROM {self.TABLE}
+                WHERE status = 'EXPIRED'
+                  AND expiry_date IS NOT NULL
+                  AND expiry_date < ?
+                  {scope_clause}
+                ORDER BY id
+                """,
+                (today, *scope_parameters),
+            ).fetchall()
+
+            if not expiring_rows and not stale_approval_rows:
+                self.connection.commit()
+                return 0
+
+            newly_expired = len(expiring_rows)
+
+            if expiring_rows:
+                self.connection.execute(
+                    f"""
+                    UPDATE {self.TABLE}
+                    SET status = 'EXPIRED'
+                    WHERE status IN ('PLANNED', 'HOLD', 'APPROVED')
+                      AND expiry_date IS NOT NULL
+                      AND expiry_date < ?
+                      {scope_clause}
+                    """,
+                    (today, *scope_parameters),
+                )
 
             synchronized = 0
-            for symbol, expiry_date in latest_expired_by_symbol.items():
-                reason = f"Swing plan expired on {expiry_date}."
+            for row in (*expiring_rows, *stale_approval_rows):
+                reason = f"Swing plan expired on {row['expiry_date']}."
+                allowed_watchlist_statuses = (
+                    ("WATCH", "APPROVED")
+                    if row in expiring_rows
+                    else ("APPROVED",)
+                )
+                status_placeholders = ",".join(
+                    "?" for _ in allowed_watchlist_statuses
+                )
                 updated = self.connection.execute(
                     f"""
                     UPDATE tradefriend_watchlist
                     SET status = 'EXPIRED',
                         decision_reason = ?,
                         decision_at = CURRENT_TIMESTAMP
-                    WHERE UPPER(symbol) = ?
-                      AND {watchlist_update_filter}
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM swing_trade_plans current_plan
-                          WHERE UPPER(current_plan.symbol) =
-                                UPPER(tradefriend_watchlist.symbol)
-                            AND current_plan.id > (
-                                SELECT MAX(expired_plan.id)
-                                FROM swing_trade_plans expired_plan
-                                WHERE UPPER(expired_plan.symbol) =
-                                      UPPER(tradefriend_watchlist.symbol)
-                                  AND expired_plan.status = 'EXPIRED'
-                                  AND expired_plan.expiry_date IS NOT NULL
-                                  AND expired_plan.expiry_date < ?
-                            )
-                            AND current_plan.status IN (
-                                'PLANNED', 'HOLD', 'APPROVED', 'TRIGGERED'
-                            )
-                            AND (
-                                current_plan.expiry_date IS NULL
-                                OR current_plan.expiry_date >= ?
-                            )
-                      )
+                    WHERE swing_plan_id = ?
+                      AND UPPER(COALESCE(status, ''))
+                          IN ({status_placeholders})
                     """,
-                    (reason, symbol, today, today),
+                    (
+                        reason,
+                        row["id"],
+                        *allowed_watchlist_statuses,
+                    ),
                 )
                 synchronized += updated.rowcount
 
@@ -887,6 +868,76 @@ class SwingPlanRepository:
         )
 
         return cursor.rowcount > 0
+
+    def refresh_watch_plan(
+        self, plan_id, symbol, updates, old_values, reason,
+    ):
+        import json
+
+        allowed = {"entry", "sl", "target1", "rr", "atr", "score"}
+        if set(updates) - allowed:
+            raise ValueError("Unsupported revalidation fields.")
+        columns = [field for field in updates if field != "score"]
+        assignments = ", ".join(f"{field} = ?" for field in columns)
+        values = [updates[field] for field in columns]
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                """
+                SELECT p.*, w.id AS watchlist_id, w.score
+                FROM swing_trade_plans p
+                JOIN tradefriend_watchlist w ON w.swing_plan_id = p.id
+                WHERE p.id = ? AND UPPER(p.symbol) = UPPER(?)
+                  AND p.status IN ('PLANNED', 'HOLD')
+                  AND UPPER(COALESCE(w.status, '')) = 'WATCH'
+                """,
+                (plan_id, symbol),
+            ).fetchone()
+            if row is None:
+                self.connection.rollback()
+                return False
+            if assignments:
+                version_conditions = " AND ".join(
+                    f"{field} IS ?" for field in columns
+                )
+                current = self.connection.execute(
+                    f"SELECT id FROM {self.TABLE} WHERE id = ? "
+                    f"AND symbol = ? AND status IN ('PLANNED', 'HOLD') "
+                    f"AND {version_conditions}",
+                    [plan_id, symbol.upper()] + [old_values.get(field) for field in columns],
+                ).fetchone()
+                if current is None:
+                    self.connection.rollback()
+                    return False
+                self.connection.execute(
+                    f"UPDATE {self.TABLE} SET {assignments} "
+                    "WHERE id = ? AND symbol = ? AND status IN ('PLANNED', 'HOLD')",
+                    values + [plan_id, symbol.upper()],
+                )
+            self.connection.execute(
+                """
+                UPDATE tradefriend_watchlist
+                SET score = ?, scanned_on = CURRENT_TIMESTAMP
+                WHERE id = ? AND swing_plan_id = ? AND UPPER(status) = 'WATCH'
+                """,
+                (updates.get("score"), row["watchlist_id"], plan_id),
+            )
+            self.connection.execute(
+                """
+                INSERT INTO swing_plan_revalidation_audit
+                    (plan_id, symbol, old_values, new_values, reason)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    plan_id, symbol.upper(), json.dumps(old_values, sort_keys=True),
+                    json.dumps(updates, sort_keys=True), reason,
+                ),
+            )
+            self.connection.commit()
+            return True
+        except Exception:
+            self.connection.rollback()
+            raise
 
     def cleanup_old_terminal_plans(self, cutoff):
         terminal_statuses = ("REJECTED", "EXPIRED")

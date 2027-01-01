@@ -2,6 +2,7 @@
 from datetime import datetime
 import math
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import config.trading_config as trading_config
 
@@ -39,6 +40,7 @@ class ExitExecutor:
         qty,
         reason="PARTIAL_BOOK",
         paper_fill_price=None,
+        action_type=None,
     ):
         return self._execute(
             trade_id,
@@ -46,6 +48,7 @@ class ExitExecutor:
             "PARTIAL_EXIT",
             reason,
             paper_fill_price,
+            action_type,
         )
 
     def execute_full_exit(
@@ -79,6 +82,7 @@ class ExitExecutor:
         leg_type,
         reason,
         paper_fill_price=None,
+        action_type=None,
     ):
         trade = self.trade_repo.fetch_by_id(trade_id)
 
@@ -125,6 +129,7 @@ class ExitExecutor:
                 order_side,
                 reason,
                 paper_fill_price,
+                action_type,
             )
 
         if not getattr(trading_config, "LIVE_TRADING_ENABLED", False):
@@ -133,7 +138,7 @@ class ExitExecutor:
             )
 
         return self._execute_live(
-            trade_id, trade, qty, leg_type, order_side, reason
+            trade_id, trade, qty, leg_type, order_side, reason, action_type
         )
 
     def _execute_paper(
@@ -145,6 +150,7 @@ class ExitExecutor:
         order_side,
         reason,
         paper_fill_price=None,
+        action_type=None,
     ):
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
         broker_order_id = f"PAPER-{leg_type}-{trade_id}-{timestamp}"
@@ -168,7 +174,9 @@ class ExitExecutor:
                     "PAPER fill price must be a positive finite number."
                 )
 
-            paper_fill_at = datetime.now().astimezone().isoformat()
+            paper_fill_at = datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).isoformat()
 
         order = {
             "trade_id": trade_id,
@@ -186,6 +194,7 @@ class ExitExecutor:
             ),
             "paper_fill_price": persisted_fill_price,
             "paper_fill_at": paper_fill_at,
+            "action_type": action_type,
         }
 
         order_id = self.order_repo.create_order(order)
@@ -193,6 +202,7 @@ class ExitExecutor:
         self._record_audit(
             trade_id, trade, qty, order_side, leg_type,
             reason, broker_order_id, "PENDING", order, "PAPER",
+            action_type=action_type,
         )
 
         self.logger.info(
@@ -212,10 +222,11 @@ class ExitExecutor:
             "order_mode": "PAPER",
             "paper_fill_price": persisted_fill_price,
             "reason": reason,
+            "action_type": action_type,
         }
 
     def _execute_live(
-        self, trade_id, trade, qty, leg_type, order_side, reason
+        self, trade_id, trade, qty, leg_type, order_side, reason, action_type=None
     ):
         if not self.angel_client or not self.angel_client.is_connected():
             raise RuntimeError(
@@ -247,6 +258,7 @@ class ExitExecutor:
             "filled_qty": 0,
             "avg_price": 0,
             "status": "SUBMITTING",
+            "action_type": action_type,
         }
 
         order_id = self.order_repo.create_order(order)
@@ -280,7 +292,8 @@ class ExitExecutor:
             self._record_audit(
                 trade_id, trade, qty, order_side, leg_type,
                 reason, local_reference, "SUBMISSION_UNKNOWN",
-                params, "ANGEL_ONE", error=str(exc),
+                params, "ANGEL_ONE", action_type=action_type,
+                error=str(exc),
             )
 
             raise RuntimeError(
@@ -299,7 +312,8 @@ class ExitExecutor:
             self._record_audit(
                 trade_id, trade, qty, order_side, leg_type,
                 reason, broker_order_id, "SUBMITTED",
-                params, "ANGEL_ONE", response=response,
+                params, "ANGEL_ONE", action_type=action_type,
+                response=response,
             )
 
         except Exception as exc:
@@ -341,6 +355,7 @@ class ExitExecutor:
         status,
         request,
         broker,
+        action_type=None,
         error=None,
         response=None,
     ):
@@ -358,6 +373,7 @@ class ExitExecutor:
             "request_payload": {
                 "leg_type": leg_type,
                 "reason": reason,
+                "action_type": action_type,
                 "request": request,
             },
             "response_payload": response or {
