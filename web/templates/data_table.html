@@ -1,5 +1,16 @@
 
 {% extends "base.html" %}
+<style>
+    .pnl-positive {
+        color: #16a34a !important;
+        font-weight: 700 !important;
+    }
+
+    .pnl-negative {
+        color: #dc2626 !important;
+        font-weight: 700 !important;
+    }
+</style>
 {% block content %}
 <section class="panel">
     <div class="tablewrap">
@@ -15,7 +26,15 @@
                 {% for row in rows %}
                 <tr>
                     {% for column in columns %}
-                    <td>{{ row.get(column, '') if row.get(column) is not none else '' }}</td>
+                   <td>
+                        {% if column == 'pnl' %}
+                            <span class="{{ 'pnl-positive' if row.get('pnl', 0)|float > 0 else 'pnl-negative' if row.get('pnl', 0)|float < 0 else '' }}">
+                                {{ row.get('pnl', '') }}
+                            </span>
+                        {% else %}
+                            {{ row.get(column, '') if row.get(column) is not none else '' }}
+                        {% endif %}
+                    </td>
                     {% endfor %}
                 </tr>
                 {% else %}

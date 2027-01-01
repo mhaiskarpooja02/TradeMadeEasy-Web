@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel daily-activity-panel">
+    <form method="get" action="/daily-activity" class="daily-activity-toolbar">
+        <label for="activity-date">Trading date</label>
+        <input id="activity-date" type="date" name="date" value="{{ selected_date }}">
+        <button type="submit">View</button>
+    </form>
+    <div class="kpis daily-activity-kpis">
+        <div class="panel"><small>Daily realized P&amp;L</small><h2>₹{{ "%.2f"|format(daily_pnl|float) }}</h2></div>
+        <div class="panel"><small>Entry executions</small><h2>{{ entry_count }}</h2></div>
+        <div class="panel"><small>Exit executions</small><h2>{{ exit_count }}</h2></div>
+        <div class="panel"><small>Total activity</small><h2>{{ events|length }}</h2></div>
+    </div>
+    <h3>Completed trades on {{ selected_date }}</h3>
+    <div class="tablewrap"><table class="data-table"><thead><tr><th>Symbol</th><th>Trade ID</th><th>Entry Date</th><th>Exit Date</th><th>Status</th><th>Realized P&amp;L</th></tr></thead>
+    <tbody>{% for row in summaries %}<tr><td>{{ row.symbol }}</td><td>{{ row.trade_id }}</td><td>{{ row.entry_date }}</td><td>{{ row.exit_date }}</td><td>{{ row.status }}</td><td>{{ row.realized_pnl }}</td></tr>{% else %}<tr><td colspan="6" class="empty">No completed trades for this date.</td></tr>{% endfor %}</tbody></table></div>
+    <h3>Execution activity</h3>
+    <div class="tablewrap"><table class="data-table"><thead><tr><th>Time</th><th>Symbol</th><th>Trade ID</th><th>Activity</th><th>Mode</th><th>Qty</th><th>Price</th><th>Realized P&amp;L</th><th>Status</th></tr></thead>
+    <tbody>{% for row in events %}<tr><td>{{ row.time }}</td><td>{{ row.symbol }}</td><td>{{ row.trade_id }}</td><td>{{ row.activity }}</td><td>{{ row.mode }}</td><td>{{ row.quantity }}</td><td>{{ row.price }}</td><td>{{ row.realized_pnl }}</td><td>{{ row.status }}</td></tr>{% else %}<tr><td colspan="9" class="empty">No confirmed executions for this date.</td></tr>{% endfor %}</tbody></table></div>
+    <p class="note">Read-only view. Dates are normalized to Asia/Kolkata; legacy records without a confirmed entry timestamp show Entry Date as Unknown.</p>
+</section>
+{% endblock %}

@@ -99,6 +99,27 @@ class TrailingStopManager:
             trade.get("trailing_sl") or initial_sl
         )
 
+        # Protective BUY milestone stops are based only on the original
+        # entry/target. They do not depend on adverse or booked quantity.
+        target = float(trade.get("target") or 0)
+        if target > entry and side == "BUY":
+            progress = (ltp - entry) / (target - entry)
+            milestone_sl = None
+            milestone_reason = None
+            if progress >= 0.75:
+                milestone_sl = entry + (target - entry) * 0.50
+                milestone_reason = "PROFIT_MILESTONE_75"
+            elif progress >= 0.50:
+                milestone_sl = entry + (target - entry) * 0.25
+                milestone_reason = "PROFIT_MILESTONE_50"
+            elif progress >= 0.25:
+                milestone_sl = entry
+                milestone_reason = "PROFIT_MILESTONE_25"
+            if milestone_sl is not None:
+                return self._save_stop(
+                    trade_id, side, existing_sl, milestone_sl, milestone_reason
+                )
+
         # Apply four-stage protection when the trade follows the
         # new divisible-by-four booking plan.
         initial_qty = int(

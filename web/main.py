@@ -2,6 +2,8 @@
 from pathlib import Path
 import json
 import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any
 
 from fastapi import FastAPI, Request, HTTPException
@@ -16,7 +18,10 @@ from web.scan_control import scan_controller
 from web.monitor_control import monitor_controller
 from web.trading_config_routes import router as trading_config_router
 
-from utils.logger import get_logger
+# Configure application logging before importing application modules.
+from utils.logger import configure_logging, get_logger
+
+configure_logging()
 
 from repositories.watchlist_repository import WatchlistRepository
 from repositories.swing_plan_repository import SwingPlanRepository
@@ -46,6 +51,10 @@ CONFIG_DIR = BASE_DIR / "config"
 TEMPLATE_DIR = BASE_DIR / "web" / "templates"
 
 logger = get_logger(__name__)
+
+logger.info(
+    "WEB APPLICATION | Logging initialized successfully."
+)
 
 app = FastAPI(
     title="TradeMadeEasy Web",
@@ -82,6 +91,7 @@ NAV_GROUPS = [
             "active-trades",
             "trade-history",
             "order-history",
+            "daily-activity",
         ],
         "items": [
             {
@@ -138,6 +148,12 @@ NAV_GROUPS = [
                 "label": "Order History",
                 "url": "/order-history",
                 "icon": "☰",
+            },
+            {
+                "key": "daily-activity",
+                "label": "Daily Activity",
+                "url": "/daily-activity",
+                "icon": "▤",
             },
         ],
     },
@@ -616,16 +632,59 @@ async def trade_monitor_stop():
 # ---------------------------------------------------------
 
 
-
 @app.get("/active-trades", response_class=HTMLResponse)
 async def active_trades(request: Request):
-    # Fetch persisted OPEN and PARTIAL trades.
+    """
+    Display persisted OPEN and PARTIAL trades.
+
+    This route is read-only:
+    - Fetches active trades through ActiveTradeRepository.
+    - Fetches NSE quotes for display-only P&L.
+    - Reads capital settings through SettingsRepository.
+    - Does not initiate entries, exits, monitoring cycles
+      or modify persisted trade records.
+    """
+
+    # -----------------------------------------------------
+    # 1. FETCH ACTIVE TRADES
+    # -----------------------------------------------------
+
     rows = fetch_active_trade_rows()
 
-    # Fetch current NSE quotes and calculate display-only P&L.
+    # -----------------------------------------------------
+    # 2. ENRICH TRADES WITH NSE QUOTES AND P&L
+    # -----------------------------------------------------
+
     rows = enrich_active_trade_rows(rows)
 
-    # Position counts.
+    # -----------------------------------------------------
+    # 3. FETCH CAPITAL SETTINGS THROUGH REPOSITORY
+    # -----------------------------------------------------
+
+    settings_repo = SettingsRepository()
+
+    try:
+        settings = settings_repo.get_settings() or {}
+    finally:
+        settings_repo.close()
+
+    max_swing_capital = float(
+        settings.get("max_swing_capital") or 0
+    )
+
+    available_capital = float(
+        settings.get("available_swing_capital") or 0
+    )
+
+    used_capital = round(
+        max_swing_capital - available_capital,
+        2,
+    )
+
+    # -----------------------------------------------------
+    # 4. POSITION COUNTS
+    # -----------------------------------------------------
+
     open_count = sum(
         str(row.get("status") or "").strip().upper() == "OPEN"
         for row in rows
@@ -636,7 +695,10 @@ async def active_trades(request: Request):
         for row in rows
     )
 
-    # Consolidated realised P&L.
+    # -----------------------------------------------------
+    # 5. CONSOLIDATED REALISED P&L
+    # -----------------------------------------------------
+
     total_realized_pnl = round(
         sum(
             float(row.get("realized_pnl") or 0)
@@ -645,7 +707,10 @@ async def active_trades(request: Request):
         2,
     )
 
-    # Include only positions with valid NSE quotes.
+    # -----------------------------------------------------
+    # 6. CONSOLIDATED UNREALISED P&L
+    # -----------------------------------------------------
+
     quoted_rows = [
         row
         for row in rows
@@ -662,14 +727,26 @@ async def active_trades(request: Request):
         2,
     )
 
-    # Avoid showing an incomplete consolidated net P&L.
+    # -----------------------------------------------------
+    # 7. CONSOLIDATED NET P&L
+    # -----------------------------------------------------
+
+    # Do not display an incomplete consolidated value
+    # when any active position has an unavailable quote.
+
     total_net_pnl = (
-        round(total_realized_pnl + total_unrealized_pnl, 2)
+        round(
+            total_realized_pnl + total_unrealized_pnl,
+            2,
+        )
         if unavailable_quotes == 0
         else None
     )
 
-    # Running Trades table columns.
+    # -----------------------------------------------------
+    # 8. RUNNING TRADES TABLE COLUMNS
+    # -----------------------------------------------------
+
     columns = [
         "id",
         "symbol",
@@ -688,7 +765,10 @@ async def active_trades(request: Request):
         "created_on",
     ]
 
-    # Monitoring status is informational only.
+    # -----------------------------------------------------
+    # 9. MONITORING STATUS
+    # -----------------------------------------------------
+
     monitor = monitor_controller.status()
 
     monitor_status = (
@@ -696,6 +776,10 @@ async def active_trades(request: Request):
         if isinstance(monitor, dict)
         else "UNKNOWN"
     )
+
+    # -----------------------------------------------------
+    # 10. RENDER ACTIVE TRADES PAGE
+    # -----------------------------------------------------
 
     return render(
         request,
@@ -708,15 +792,19 @@ async def active_trades(request: Request):
         open_count=open_count,
         partial_count=partial_count,
         monitor_status=monitor_status,
+        available_capital=available_capital,
+        used_capital=used_capital,
         total_realized_pnl=total_realized_pnl,
         total_unrealized_pnl=total_unrealized_pnl,
         total_net_pnl=total_net_pnl,
         unavailable_quotes=unavailable_quotes,
+        money=money,
     )
 
 # ---------------------------------------------------------
 # TRADE HISTORY
 # ---------------------------------------------------------
+
 
 @app.get("/trade-history", response_class=HTMLResponse)
 async def trade_history(request: Request):
@@ -724,12 +812,19 @@ async def trade_history(request: Request):
         "tradefriend_trade_history.db",
         """
         SELECT id, symbol, entry, exit_price, qty, initial_qty,
-               exit_reason, status, entry_day, created_on, closed_on
+               exit_reason, status, entry_day, created_on, closed_on,
+               realized_pnl
         FROM tradefriend_trade_history
         ORDER BY id DESC
         LIMIT 500
         """,
     )
+
+    for row in rows:
+        row["pnl"] = (
+            round(float(row.get("realized_pnl") or 0), 2)
+            if row.get("realized_pnl") is not None else ""
+        )
 
     return render(
         request,
@@ -744,6 +839,7 @@ async def trade_history(request: Request):
             "exit_price",
             "qty",
             "initial_qty",
+            "pnl",
             "exit_reason",
             "status",
             "entry_day",
@@ -758,6 +854,7 @@ async def trade_history(request: Request):
 # ---------------------------------------------------------
 # ORDER HISTORY
 # ---------------------------------------------------------
+
 
 @app.get("/order-history", response_class=HTMLResponse)
 async def order_history(request: Request):
@@ -780,10 +877,12 @@ async def order_history(request: Request):
     ))
 
     symbol_by_trade_id = {}
+    entry_price_by_trade_id = {}
 
     if trade_ids:
         placeholders = ", ".join("?" for _ in trade_ids)
 
+        # Retrieve trade symbols.
         trade_rows = db_rows(
             "tradefriend_trades.db",
             f"""
@@ -799,6 +898,7 @@ async def order_history(request: Request):
             for row in trade_rows
         }
 
+        # Retrieve symbols for trades already moved to history.
         missing_trade_ids = [
             trade_id
             for trade_id in trade_ids
@@ -825,10 +925,65 @@ async def order_history(request: Request):
                 for row in history_rows
             })
 
+        # Calculate weighted average entry price per trade.
+        entry_rows = db_rows(
+            "tradefriend_orders.db",
+            f"""
+            SELECT trade_id, filled_qty, avg_price
+            FROM tradefriend_orders
+            WHERE trade_id IN ({placeholders})
+              AND UPPER(leg_type) = 'ENTRY'
+              AND filled_qty > 0
+            """,
+            tuple(trade_ids),
+        )
+
+        entry_totals = {}
+
+        for item in entry_rows:
+            trade_id = item["trade_id"]
+            qty = int(item.get("filled_qty") or 0)
+            price = float(item.get("avg_price") or 0)
+
+            if qty > 0 and price > 0:
+                total_qty, total_value = entry_totals.get(
+                    trade_id, (0, 0.0)
+                )
+
+                entry_totals[trade_id] = (
+                    total_qty + qty,
+                    total_value + (qty * price),
+                )
+
+        for trade_id, (total_qty, total_value) in entry_totals.items():
+            if total_qty > 0:
+                entry_price_by_trade_id[trade_id] = (
+                    total_value / total_qty
+                )
+
+    # Calculate realized P&L for each exit order.
     for row in rows:
         row["symbol"] = (
             symbol_by_trade_id.get(row.get("trade_id")) or ""
         )
+
+        row["pnl"] = ""
+
+        leg_type = (row.get("leg_type") or "").upper()
+
+        if leg_type in ("EXIT", "PARTIAL_EXIT"):
+            entry_price = entry_price_by_trade_id.get(
+                row.get("trade_id")
+            )
+
+            exit_price = float(row.get("avg_price") or 0)
+            filled_qty = int(row.get("filled_qty") or 0)
+
+            if entry_price is not None and exit_price > 0 and filled_qty > 0:
+                row["pnl"] = round(
+                    (exit_price - entry_price) * filled_qty,
+                    2,
+                )
 
     return render(
         request,
@@ -848,12 +1003,165 @@ async def order_history(request: Request):
             "qty",
             "filled_qty",
             "avg_price",
+            "pnl",
             "status",
             "rejection_reason",
             "created_on",
         ],
         rows=rows,
         empty="No order records found.",
+    )
+
+# ---------------------------------------------------------
+# DAILY ACTIVITY
+# ---------------------------------------------------------
+
+
+@app.get("/daily-activity", response_class=HTMLResponse)
+async def daily_activity(request: Request):
+    """Strictly read-only activity view over the existing databases."""
+    trades = db_rows("tradefriend_trades.db", "SELECT * FROM tradefriend_trades")
+    history = db_rows("tradefriend_trade_history.db", "SELECT * FROM tradefriend_trade_history")
+    orders = db_rows(
+        "tradefriend_orders.db",
+        """SELECT id, trade_id, order_mode, leg_type, filled_qty, avg_price,
+                  status, created_on, paper_fill_at
+           FROM tradefriend_orders
+           WHERE UPPER(status) = 'FILLED' AND filled_qty > 0
+           ORDER BY id""",
+    )
+
+    def day(value):
+        if not value:
+            return ""
+        text = str(value).strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+            return str(parsed.astimezone(ZoneInfo("Asia/Kolkata")).date())
+        except ValueError:
+            return text[:10]
+
+    def local_datetime(value):
+        if not value:
+            return None
+        text = str(value).strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+        return parsed.astimezone(ZoneInfo("Asia/Kolkata"))
+
+    def display_time(value):
+        parsed = local_datetime(value)
+        return parsed.strftime("%d-%b-%Y %I:%M:%S %p") if parsed else "Unknown"
+
+    dates = {day(row.get("closed_on")) for row in history}
+    dates.update(day(row.get("paper_fill_at") or row.get("created_on")) for row in orders)
+    dates.update(day(row.get("first_entry_time")) for row in trades)
+    dates.discard("")
+    selected_date = request.query_params.get("date") or (
+        max(dates) if dates else datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    )
+
+    by_trade = {int(row["id"]): row for row in trades}
+    for row in history:
+        if row.get("source_trade_id") is not None:
+            by_trade.setdefault(int(row["source_trade_id"]), row)
+
+    # Legacy completed trades may not have entry_day persisted. Derive the
+    # date only from a confirmed PAPER ENTRY fill, never from trade creation.
+    entry_dates_by_trade = {}
+    entry_times_by_trade = {}
+    for order in orders:
+        if str(order.get("leg_type") or "").upper() != "ENTRY":
+            continue
+        if int(order.get("filled_qty") or 0) <= 0:
+            continue
+        fill_at = order.get("paper_fill_at")
+        parsed = local_datetime(fill_at)
+        if parsed is None:
+            continue
+        trade_id = int(order["trade_id"])
+        previous = entry_times_by_trade.get(trade_id)
+        if previous is None or parsed < previous:
+            entry_times_by_trade[trade_id] = parsed
+            entry_dates_by_trade[trade_id] = str(parsed.date())
+
+    events = []
+    exit_trade_ids = set()
+    for order in orders:
+        if day(order.get("paper_fill_at") or order.get("created_on")) != selected_date:
+            continue
+        trade = by_trade.get(int(order["trade_id"]), {})
+        leg = str(order.get("leg_type") or "").upper()
+        qty = int(order.get("filled_qty") or 0)
+        price = float(order.get("avg_price") or 0)
+        pnl = 0.0
+        if leg in ("EXIT", "PARTIAL_EXIT"):
+            pnl = round((price - float(trade.get("entry") or 0)) * qty, 2)
+            exit_trade_ids.add(int(order["trade_id"]))
+        events.append({
+            "time": display_time(
+                order.get("paper_fill_at") or order.get("created_on")
+            ),
+            "symbol": trade.get("symbol", ""),
+            "trade_id": order.get("trade_id"),
+            "activity": "Entry execution" if leg == "ENTRY" else (
+                "Final exit execution" if leg == "EXIT" else "Partial exit execution"
+            ),
+            "mode": order.get("order_mode"),
+            "quantity": qty,
+            "price": price,
+            "realized_pnl": pnl,
+            "status": trade.get("status", ""),
+        })
+
+    def completed_entry_date(row):
+        if row.get("entry_day"):
+            return row["entry_day"]
+        source_trade_id = row.get("source_trade_id")
+        if source_trade_id is None:
+            return "Unknown"
+        trade_id = int(source_trade_id)
+        return (
+            entry_dates_by_trade.get(trade_id)
+            or day(by_trade.get(trade_id, {}).get("first_entry_time"))
+            or "Unknown"
+        )
+
+    summaries = [
+        {
+            "symbol": row.get("symbol"),
+            "trade_id": row.get("source_trade_id"),
+            "entry_date": completed_entry_date(row),
+            "exit_date": day(row.get("closed_on")),
+            "status": row.get("status"),
+            "realized_pnl": round(float(row.get("realized_pnl") or 0), 2),
+        }
+        for row in history if day(row.get("closed_on")) == selected_date
+    ]
+    daily_pnl = sum(float(row["realized_pnl"]) for row in events)
+    daily_pnl += sum(
+        float(row.get("realized_pnl") or 0) for row in history
+        if day(row.get("closed_on")) == selected_date
+        and row.get("source_trade_id") not in exit_trade_ids
+    )
+
+    return render(
+        request, "daily_activity.html", "daily-activity",
+        "Daily Trading Activity",
+        "Read-only activity for one India trading date",
+        selected_date=selected_date,
+        available_dates=sorted(dates, reverse=True),
+        events=sorted(events, key=lambda row: str(row.get("time") or "")),
+        summaries=summaries,
+        daily_pnl=round(daily_pnl, 2),
+        entry_count=sum(1 for row in events if row["activity"] == "Entry execution"),
+        exit_count=sum(1 for row in events if "exit" in row["activity"].lower()),
     )
 
 
@@ -947,56 +1255,56 @@ async def trading_configuration_page(request: Request):
 # ANGEL ONE CONFIGURATION
 # ---------------------------------------------------------
 
-@app.get("/broker-config", response_class=HTMLResponse)
-async def broker_config(request: Request):
-    credentials = load_json_config("credentials.json")
-    indicators = load_json_config("indicator_helper.json")
+# @app.get("/broker-config", response_class=HTMLResponse)
+# async def broker_config(request: Request):
+#     credentials = load_json_config("credentials.json")
+#     indicators = load_json_config("indicator_helper.json")
 
-    angel = credentials.get("angel", {})
-    email_credentials = credentials.get("email_Credsettings", {})
-    email_settings = indicators.get("email_settings", {})
+#     angel = credentials.get("angel", {})
+#     email_credentials = credentials.get("email_Credsettings", {})
+#     email_settings = indicators.get("email_settings", {})
 
-    order_config = db_one(
-        "tradefriend_order_config.db",
-        """
-        SELECT *
-        FROM tradefriend_order_config
-        ORDER BY id DESC
-        LIMIT 1
-        """,
-    )
+#     order_config = db_one(
+#         "tradefriend_order_config.db",
+#         """
+#         SELECT *
+#         FROM tradefriend_order_config
+#         ORDER BY id DESC
+#         LIMIT 1
+#         """,
+#     )
 
-    angel_view = {
-        "username": angel.get("USERNAME", ""),
-        "api_key_status": secret_status(angel.get("API_KEY")),
-        "pin_status": secret_status(angel.get("PIN")),
-        "totp_status": secret_status(angel.get("TOTP_QR")),
-        "enabled": angel.get("enabled", False),
-        "auto_order": angel.get("auto_order", False),
-    }
+#     angel_view = {
+#         "username": angel.get("USERNAME", ""),
+#         "api_key_status": secret_status(angel.get("API_KEY")),
+#         "pin_status": secret_status(angel.get("PIN")),
+#         "totp_status": secret_status(angel.get("TOTP_QR")),
+#         "enabled": angel.get("enabled", False),
+#         "auto_order": angel.get("auto_order", False),
+#     }
 
-    email_view = {
-        "sender_email": email_credentials.get("sender_email", ""),
-        "password_status": secret_status(
-            email_credentials.get("sender_password")
-        ),
-        "enabled": email_settings.get("emailenabeled", False),
-        "receiver_emails": email_settings.get("receiver_emails", []),
-        "subject_template": email_settings.get("subject_template", ""),
-        "body_template": email_settings.get("body_template", ""),
-    }
+#     email_view = {
+#         "sender_email": email_credentials.get("sender_email", ""),
+#         "password_status": secret_status(
+#             email_credentials.get("sender_password")
+#         ),
+#         "enabled": email_settings.get("emailenabeled", False),
+#         "receiver_emails": email_settings.get("receiver_emails", []),
+#         "subject_template": email_settings.get("subject_template", ""),
+#         "body_template": email_settings.get("body_template", ""),
+#     }
 
-    return render(
-        request,
-        "broker_config.html",
-        "broker-config",
-        "Angel One Configuration",
-        "Existing Angel One, indicator and email configuration",
-        angel=angel_view,
-        indicators=indicators,
-        email=email_view,
-        config=order_config,
-    )
+#     return render(
+#         request,
+#         "broker_config.html",
+#         "broker-config",
+#         "Angel One Configuration",
+#         "Existing Angel One, indicator and email configuration",
+#         angel=angel_view,
+#         indicators=indicators,
+#         email=email_view,
+#         config=order_config,
+#     )
 
 
 # ---------------------------------------------------------
@@ -1373,3 +1681,486 @@ async def confirm_watchlist_cleanup(request: Request):
                         "WATCHLIST CLEANUP API | Repository close failed: %s",
                         type(repository).__name__,
                     )
+
+
+
+# ---------------------------------------------------------
+# ANGEL ONE CONFIGURATION
+# ---------------------------------------------------------
+
+@app.get("/broker-config", response_class=HTMLResponse)
+async def broker_config(request: Request):
+    credentials = load_json_config("credentials.json")
+    indicators = load_json_config("indicator_helper.json")
+
+    angel = credentials.get("angel", {})
+    email_credentials = credentials.get("email_Credsettings", {})
+    email_settings = indicators.get("email_settings", {})
+
+    order_config = db_one(
+        "tradefriend_order_config.db",
+        """
+        SELECT *
+        FROM tradefriend_order_config
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+    )
+
+    angel_view = {
+        "username": angel.get("USERNAME") or angel.get("username") or "",
+        "api_key_status": secret_status(
+            angel.get("API_KEY") or angel.get("api_key")
+        ),
+        "pin_status": secret_status(
+            angel.get("PIN") or angel.get("pin")
+        ),
+        "totp_status": secret_status(
+            angel.get("TOTP_QR") or angel.get("totp_secret")
+        ),
+        "enabled": angel.get("enabled", False),
+        "auto_order": angel.get("auto_order", False),
+    }
+
+    email_view = {
+        "sender_email": email_credentials.get("sender_email", ""),
+        "password_status": secret_status(
+            email_credentials.get("sender_password")
+        ),
+        "enabled": email_settings.get("emailenabeled", False),
+        "receiver_emails": email_settings.get("receiver_emails", []),
+        "subject_template": email_settings.get("subject_template", ""),
+        "body_template": email_settings.get("body_template", ""),
+    }
+
+    return render(
+        request,
+        "broker_config.html",
+        "broker-config",
+        "Angel One Configuration",
+        "Manage broker, indicator and email configuration",
+        angel=angel_view,
+        indicators=indicators,
+        email=email_view,
+        config=order_config or {},
+    )
+
+
+# ---------------------------------------------------------
+# CONFIGURATION HELPERS
+# ---------------------------------------------------------
+
+def _save_config_json(filename, data):
+    """
+    Save a JSON configuration file safely.
+    Existing file content is preserved except for supplied changes.
+    """
+    import json
+    import os
+    import tempfile
+
+    from config.paths import CONFIG_DIR
+
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    destination = CONFIG_DIR / filename
+
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=filename + ".",
+        suffix=".tmp",
+        dir=str(CONFIG_DIR),
+    )
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(data, file, indent=4, ensure_ascii=False)
+            file.write("\n")
+
+        os.replace(temporary_path, destination)
+
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
+
+
+def _read_config_json(filename):
+    import json
+
+    from config.paths import CONFIG_DIR
+
+    path = CONFIG_DIR / filename
+
+    if not path.exists():
+        return {}
+
+    with path.open("r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    if not isinstance(data, dict):
+        raise ValueError(f"{filename} must contain a JSON object.")
+
+    return data
+
+
+def _form_checkbox(form, name):
+    return str(form.get(name, "")).strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+# ---------------------------------------------------------
+# SAVE ANGEL ONE SETTINGS
+# ---------------------------------------------------------
+
+@app.post("/broker-config/angel")
+async def save_angel_configuration(request: Request):
+    from fastapi import HTTPException
+    from fastapi.responses import RedirectResponse
+
+    try:
+        form = await request.form()
+        credentials = _read_config_json("credentials.json")
+
+        angel = credentials.get("angel")
+
+        if not isinstance(angel, dict):
+            angel = {}
+
+        username = str(form.get("username", "")).strip()
+
+        if not username:
+            raise ValueError("Angel One client code is required.")
+
+        angel["USERNAME"] = username
+
+        # Blank secret fields preserve existing credentials.
+        secret_fields = {
+            "api_key": "API_KEY",
+            "pin": "PIN",
+            "totp_secret": "TOTP_QR",
+        }
+
+        for form_key, json_key in secret_fields.items():
+            value = str(form.get(form_key, "")).strip()
+
+            if value:
+                angel[json_key] = value
+
+        angel["enabled"] = _form_checkbox(form, "enabled")
+        angel["auto_order"] = _form_checkbox(form, "auto_order")
+
+        credentials["angel"] = angel
+
+        _save_config_json("credentials.json", credentials)
+
+        logger.info("Angel One configuration updated through web UI")
+
+        return RedirectResponse(
+            "/broker-config#brokers",
+            status_code=303,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    except Exception:
+        logger.exception("Could not save Angel One configuration")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save Angel One configuration.",
+        )
+
+
+# ---------------------------------------------------------
+# SAVE ORDER CONFIGURATION
+# ---------------------------------------------------------
+
+@app.post("/broker-config/order")
+async def save_order_configuration(request: Request):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from fastapi import HTTPException
+    from fastapi.responses import RedirectResponse
+    from config.paths import DATABASE_DIR
+
+    try:
+        form = await request.form()
+
+        order_mode = str(
+            form.get("order_mode", "PAPER")
+        ).strip().upper()
+
+        if order_mode not in {"PAPER", "LIVE"}:
+            raise ValueError("Order mode must be PAPER or LIVE.")
+
+        def positive_quantity(field):
+            try:
+                value = int(form.get(field, 1))
+            except (TypeError, ValueError):
+                raise ValueError(f"{field} must be a whole number.")
+
+            if value < 1:
+                raise ValueError(f"{field} must be at least 1.")
+
+            return value
+
+        values = {
+            "order_mode": order_mode,
+            "allow_multi_broker": int(
+                _form_checkbox(form, "allow_multi_broker")
+            ),
+            "dhan_enabled": int(
+                _form_checkbox(form, "dhan_enabled")
+            ),
+            "dhan_auto_order": int(
+                _form_checkbox(form, "dhan_auto_order")
+            ),
+            "dhan_max_qty": positive_quantity("dhan_max_qty"),
+            "angel_enabled": int(
+                _form_checkbox(form, "angel_enabled")
+            ),
+            "angel_auto_order": int(
+                _form_checkbox(form, "angel_auto_order")
+            ),
+            "angel_max_qty": positive_quantity("angel_max_qty"),
+            "updated_on": datetime.now(timezone.utc).isoformat(),
+        }
+
+        database_path = (
+            DATABASE_DIR / "tradefriend_order_config.db"
+        )
+
+        if not database_path.exists():
+            raise ValueError("Order configuration database was not found.")
+
+        with sqlite3.connect(str(database_path), timeout=15) as connection:
+            connection.execute("PRAGMA busy_timeout = 15000")
+
+            existing = connection.execute(
+                """
+                SELECT id
+                FROM tradefriend_order_config
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+            if existing:
+                connection.execute(
+                    """
+                    UPDATE tradefriend_order_config
+                    SET
+                        order_mode = :order_mode,
+                        allow_multi_broker = :allow_multi_broker,
+                        dhan_enabled = :dhan_enabled,
+                        dhan_auto_order = :dhan_auto_order,
+                        dhan_max_qty = :dhan_max_qty,
+                        angel_enabled = :angel_enabled,
+                        angel_auto_order = :angel_auto_order,
+                        angel_max_qty = :angel_max_qty,
+                        updated_on = :updated_on
+                    WHERE id = :id
+                    """,
+                    {**values, "id": existing[0]},
+                )
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO tradefriend_order_config (
+                        order_mode,
+                        allow_multi_broker,
+                        dhan_enabled,
+                        dhan_auto_order,
+                        dhan_max_qty,
+                        angel_enabled,
+                        angel_auto_order,
+                        angel_max_qty,
+                        updated_on
+                    )
+                    VALUES (
+                        :order_mode,
+                        :allow_multi_broker,
+                        :dhan_enabled,
+                        :dhan_auto_order,
+                        :dhan_max_qty,
+                        :angel_enabled,
+                        :angel_auto_order,
+                        :angel_max_qty,
+                        :updated_on
+                    )
+                    """,
+                    values,
+                )
+
+        logger.info("Order configuration updated through web UI")
+
+        return RedirectResponse(
+            "/broker-config#brokers",
+            status_code=303,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    except Exception:
+        logger.exception("Could not save order configuration")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save order configuration.",
+        )
+
+
+# ---------------------------------------------------------
+# SAVE INDICATOR SETTINGS
+# ---------------------------------------------------------
+
+@app.post("/broker-config/indicators")
+async def save_indicator_configuration(request: Request):
+    from fastapi import HTTPException
+    from fastapi.responses import RedirectResponse
+
+    try:
+        form = await request.form()
+        indicators = _read_config_json("indicator_helper.json")
+
+        for key, old_value in list(indicators.items()):
+            if key == "email_settings":
+                continue
+
+            field_name = f"indicator_{key}"
+
+            if field_name not in form:
+                continue
+
+            raw_value = str(form.get(field_name, "")).strip()
+
+            if not raw_value:
+                raise ValueError(f"{key} cannot be blank.")
+
+            if isinstance(old_value, bool):
+                indicators[key] = raw_value.lower() in {
+                    "1", "true", "yes", "on"
+                }
+
+            elif isinstance(old_value, int):
+                indicators[key] = int(raw_value)
+
+            elif isinstance(old_value, float):
+                indicators[key] = float(raw_value)
+
+            else:
+                indicators[key] = raw_value
+
+        _save_config_json("indicator_helper.json", indicators)
+
+        logger.info("Indicator configuration updated through web UI")
+
+        return RedirectResponse(
+            "/broker-config#indicators",
+            status_code=303,
+        )
+
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    except Exception:
+        logger.exception("Could not save indicator configuration")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save indicator configuration.",
+        )
+
+
+# ---------------------------------------------------------
+# SAVE EMAIL SETTINGS
+# ---------------------------------------------------------
+
+@app.post("/broker-config/email")
+async def save_email_configuration(request: Request):
+    from fastapi import HTTPException
+    from fastapi.responses import RedirectResponse
+
+    try:
+        form = await request.form()
+
+        credentials = _read_config_json("credentials.json")
+        indicators = _read_config_json("indicator_helper.json")
+
+        email_credentials = credentials.get("email_Credsettings")
+
+        if not isinstance(email_credentials, dict):
+            email_credentials = {}
+
+        email_settings = indicators.get("email_settings")
+
+        if not isinstance(email_settings, dict):
+            email_settings = {}
+
+        sender_email = str(
+            form.get("sender_email", "")
+        ).strip()
+
+        if sender_email:
+            email_credentials["sender_email"] = sender_email
+
+        # Blank password preserves the existing password.
+        sender_password = str(
+            form.get("sender_password", "")
+        ).strip()
+
+        if sender_password:
+            email_credentials["sender_password"] = sender_password
+
+        receiver_text = str(
+            form.get("receiver_emails", "")
+        ).strip()
+
+        receivers = [
+            address.strip()
+            for address in receiver_text.split(",")
+            if address.strip()
+        ]
+
+        for address in receivers:
+            if "@" not in address or "." not in address.split("@")[-1]:
+                raise ValueError(
+                    f"Invalid receiver email address: {address}"
+                )
+
+        email_settings["emailenabeled"] = _form_checkbox(
+            form, "email_enabled"
+        )
+        email_settings["receiver_emails"] = receivers
+        email_settings["subject_template"] = str(
+            form.get("subject_template", "")
+        )
+        email_settings["body_template"] = str(
+            form.get("body_template", "")
+        )
+
+        credentials["email_Credsettings"] = email_credentials
+        indicators["email_settings"] = email_settings
+
+        _save_config_json("credentials.json", credentials)
+        _save_config_json("indicator_helper.json", indicators)
+
+        logger.info("Email configuration updated through web UI")
+
+        return RedirectResponse(
+            "/broker-config#email",
+            status_code=303,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    except Exception:
+        logger.exception("Could not save email configuration")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save email configuration.",
+        )

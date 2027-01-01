@@ -10,117 +10,196 @@
         <a href="#email">Email Settings</a>
     </div>
 
+    <!-- ANGEL ONE -->
     <div id="brokers">
         <h2>Angel One Configuration</h2>
 
-        <div class="formgrid">
-            <label>Client Code
-                <input value="{{ angel.username }}" readonly>
-            </label>
+        <form method="post" action="/broker-config/angel">
+            <div class="formgrid">
 
-            <label>API Key
-                <input value="{{ angel.api_key_status }}" readonly>
-            </label>
+                <label>Client Code
+                    <input type="text" name="username"
+                           value="{{ angel.username }}">
+                </label>
 
-            <label>PIN
-                <input value="{{ angel.pin_status }}" readonly>
-            </label>
+                <label>API Key
+                     <input type="text" name="api_key" value="{{ angel.api_key_value }}">
+                           
+                </label>
 
-            <label>TOTP Secret
-                <input value="{{ angel.totp_status }}" readonly>
-            </label>
+                <label>PIN
+                    <input type="text" name="pin"
+                           placeholder="{{ angel.pin_status }} — leave blank to keep">
+                </label>
 
-            <label>
-                <input type="checkbox"
-                    {% if angel.enabled %}checked{% endif %}
-                    disabled>
-                Angel One Enabled
-            </label>
+                <label>TOTP Secret
+                    <input type="text" name="totp_secret"
+                           placeholder="{{ angel.totp_status }} — leave blank to keep">
+                </label>
 
-            <label>
-                <input type="checkbox"
-                    {% if angel.auto_order %}checked{% endif %}
-                    disabled>
-                Auto Order
-            </label>
-        </div>
+                <label>
+                    <input type="checkbox" name="enabled" value="1"
+                           {% if angel.enabled %}checked{% endif %}>
+                    Angel One Enabled
+                </label>
 
-        <h3>Order Configuration from Database</h3>
+                <label>
+                    <input type="checkbox" name="auto_order" value="1"
+                           {% if angel.auto_order %}checked{% endif %}>
+                    Auto Order
+                </label>
 
-        <div class="formgrid">
-            <label>Order Mode
-                <input value="{{ config.get('order_mode', '') }}" readonly>
-            </label>
+            </div>
 
-            <label>Angel Enabled in Order Config
-                <input value="{{ config.get('angel_enabled', '') }}" readonly>
-            </label>
+            <button type="submit">Save Angel One Settings</button>
+        </form>
 
-            <label>Angel Auto Order
-                <input value="{{ config.get('angel_auto_order', '') }}" readonly>
-            </label>
+        <hr>
 
-            <label>Maximum Quantity
-                <input value="{{ config.get('angel_max_qty', '') }}" readonly>
-            </label>
-        </div>
+        <h3>Order Configuration</h3>
 
-        <p class="note">
-            API Key, PIN and TOTP values are protected and not displayed.
-        </p>
+        <form method="post" action="/broker-config/order">
+            <div class="formgrid">
+
+                <label>Order Mode
+                    <select name="order_mode">
+                        <option value="PAPER"
+                            {% if config and config.get('order_mode') == 'PAPER' %}selected{% endif %}>
+                            PAPER
+                        </option>
+                        <option value="LIVE"
+                            {% if config and config.get('order_mode') == 'LIVE' %}selected{% endif %}>
+                            LIVE
+                        </option>
+                    </select>
+                </label>
+
+                <label>
+                    <input type="checkbox" name="allow_multi_broker" value="1"
+                           {% if config and config.get('allow_multi_broker') %}checked{% endif %}>
+                    Allow Multiple Brokers
+                </label>
+
+                <label>
+                    <input type="checkbox" name="angel_enabled" value="1"
+                           {% if config and config.get('angel_enabled') %}checked{% endif %}>
+                    Angel One Enabled
+                </label>
+
+                <label>
+                    <input type="checkbox" name="angel_auto_order" value="1"
+                           {% if config and config.get('angel_auto_order') %}checked{% endif %}>
+                    Angel One Auto Order
+                </label>
+
+                <label>Angel One Maximum Quantity
+                    <input type="number" name="angel_max_qty" min="1"
+                           value="{{ config.get('angel_max_qty', 1) if config else 1 }}"
+                           required>
+                </label>
+
+                <label>
+                    <input type="checkbox" name="dhan_enabled" value="1"
+                           {% if config and config.get('dhan_enabled') %}checked{% endif %}>
+                    Dhan Enabled
+                </label>
+
+                <label>
+                    <input type="checkbox" name="dhan_auto_order" value="1"
+                           {% if config and config.get('dhan_auto_order') %}checked{% endif %}>
+                    Dhan Auto Order
+                </label>
+
+                <label>Dhan Maximum Quantity
+                    <input type="number" name="dhan_max_qty" min="1"
+                           value="{{ config.get('dhan_max_qty', 1) if config else 1 }}"
+                           required>
+                </label>
+
+            </div>
+
+            <button type="submit">Save Order Configuration</button>
+
+            <p class="note">
+                Selecting LIVE here does not override the application's
+                independent LIVE_TRADING_ENABLED and PAPER_TRADE safety controls.
+            </p>
+        </form>
     </div>
 
     <hr>
 
+    <!-- INDICATORS -->
     <div id="indicators">
         <h2>Indicator Configuration</h2>
 
-        <div class="formgrid">
-            {% for key, value in indicators.items() %}
-                {% if key != 'email_settings' %}
-                    <label>{{ key }}
-                        <input value="{{ value }}" readonly>
-                    </label>
-                {% endif %}
-            {% endfor %}
-        </div>
+        <form method="post" action="/broker-config/indicators">
+            <div class="formgrid">
+
+                {% for key, value in indicators.items() %}
+                    {% if key != 'email_settings' %}
+                        <label>{{ key }}
+                            <input
+                                type="{% if value is number %}number{% else %}text{% endif %}"
+                                name="indicator_{{ key }}"
+                                value="{{ value }}"
+                                step="any"
+                                required>
+                        </label>
+                    {% endif %}
+                {% endfor %}
+
+            </div>
+
+            <button type="submit">Save Indicator Settings</button>
+        </form>
     </div>
 
     <hr>
 
+    <!-- EMAIL -->
     <div id="email">
         <h2>Email Settings</h2>
 
-        <div class="formgrid">
-            <label>Sender Email
-                <input value="{{ email.sender_email }}" readonly>
-            </label>
+        <form method="post" action="/broker-config/email">
 
-            <label>Sender Password
-                <input value="{{ email.password_status }}" readonly>
-            </label>
+            <div class="formgrid">
 
-            <label>
-                <input type="checkbox"
-                    {% if email.enabled %}checked{% endif %}
-                    disabled>
-                Email Enabled
-            </label>
-        </div>
+                <label>Sender Email
+                    <input type="email" name="sender_email"
+                           value="{{ email.sender_email }}">
+                </label>
 
-        <label>Receiver Emails</label>
-        <textarea readonly>{{ email.receiver_emails | join(', ') }}</textarea>
+                <label>Sender Password
+                    <input type="password" name="sender_password"
+                           placeholder="{{ email.password_status }} — leave blank to keep">
+                </label>
 
-        <label>Subject Template</label>
-        <input value="{{ email.subject_template }}" readonly>
+                <label>
+                    <input type="checkbox" name="email_enabled" value="1"
+                           {% if email.enabled %}checked{% endif %}>
+                    Email Enabled
+                </label>
 
-        <label>Body Template</label>
-        <textarea readonly>{{ email.body_template }}</textarea>
+            </div>
+
+            <label>Receiver Emails (comma separated)</label>
+            <textarea name="receiver_emails" rows="3">{{ email.receiver_emails | join(', ') }}</textarea>
+
+            <label>Subject Template</label>
+            <input type="text" name="subject_template"
+                   value="{{ email.subject_template }}">
+
+            <label>Body Template</label>
+            <textarea name="body_template" rows="6">{{ email.body_template }}</textarea>
+
+            <button type="submit">Save Email Settings</button>
+        </form>
     </div>
 
     <p class="note">
-        Configuration is loaded from your existing JSON files and SQLite
-        database. Editing and saving will be connected separately.
+        Passwords and authentication secrets are never displayed.
+        Leave secret fields blank to preserve existing values.
     </p>
 
 </section>

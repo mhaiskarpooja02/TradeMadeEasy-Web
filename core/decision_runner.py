@@ -1,5 +1,6 @@
 
 import logging
+import threading
 import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -7,6 +8,7 @@ from zoneinfo import ZoneInfo
 from config.trading_config import REQUEST_DELAY_SEC
 from core.trade_status import PlanStatus
 from core.decision_engine import DecisionEngine
+from core.historical_plan_revalidator import HistoricalPlanRevalidator
 from repositories.swing_plan_repository import SwingPlanRepository
 from repositories.trade_repository import TradeRepository
 from repositories.settings_repository import SettingsRepository
@@ -15,12 +17,13 @@ from reports.morning_report_generator import MorningReportGenerator
 from services.email_service import EmailService
 
 logger = logging.getLogger(__name__)
+_DECISION_RUN_LOCK = threading.Lock()
 
 
 class DecisionRunner:
     """Evaluate swing plans and create or refresh READY trades."""
 
-    def __init__(self):
+    def __init__(self, historical_revalidator=None):
         self.swing_plan_repo = SwingPlanRepository()
         self.trade_repo = TradeRepository()
         self.settings_repo = SettingsRepository()
@@ -36,6 +39,9 @@ class DecisionRunner:
         self.engine = DecisionEngine(
             self.trade_repo,
             self.settings_repo,
+        )
+        self.historical_revalidator = historical_revalidator or HistoricalPlanRevalidator(
+            self.swing_plan_repo, self.trade_repo,
         )
 
         self.report = MorningReportGenerator(
@@ -246,6 +252,17 @@ class DecisionRunner:
         return plan_ids
 
     def run(self, plan_ids=None):
+        """Run one serialized DecisionRunner pass.
+
+        Web auto-stage, manual retry, and the in-process scheduler share this
+        lock so only one decision pass can evaluate/create READY trades at a
+        time. Candidate selection happens after the lock is acquired, so a
+        waiting caller sees the latest plan/trade state.
+        """
+        with _DECISION_RUN_LOCK:
+            return self._run_locked(plan_ids)
+
+    def _run_locked(self, plan_ids=None):
         today = date.today().isoformat()
         counts = {
             "processed": 0,
@@ -537,6 +554,45 @@ class DecisionRunner:
                         })
                         continue
 
+                    revalidation = self.historical_revalidator.revalidate(plan)
+                    revalidation_status = revalidation.get("status")
+                    if revalidation_status == "HOLD":
+                        reason = revalidation.get("reason", "Historical revalidation is pending.")
+                        if not self.swing_plan_repo.mark_decision_and_watchlist(
+                            plan_id, symbol, PlanStatus.HOLD, reason,
+                        ):
+                            raise RuntimeError("Historical revalidation HOLD could not be persisted.")
+                        counts["held"] += 1
+                        self._add_report(plan, "HOLD", reason)
+                        results.append({
+                            "plan_id": plan_id, "symbol": symbol,
+                            "decision": "HOLD", "status": "HOLD",
+                            "reason": reason,
+                        })
+                        continue
+                    if revalidation_status == "INVALID":
+                        reason = revalidation.get("reason", "Historical setup is invalid.")
+                        if not self.swing_plan_repo.mark_decision_and_watchlist(
+                            plan_id, symbol, PlanStatus.REJECTED, reason,
+                        ):
+                            raise RuntimeError("Historical revalidation rejection could not be persisted.")
+                        counts["rejected"] += 1
+                        self._add_report(plan, "REJECTED", reason)
+                        results.append({
+                            "plan_id": plan_id, "symbol": symbol,
+                            "decision": "REJECTED", "status": "REJECTED",
+                            "reason": reason,
+                        })
+                        continue
+                    if revalidation_status == "SKIPPED":
+                        counts["skipped"] += 1
+                        results.append({
+                            "plan_id": plan_id, "symbol": symbol,
+                            "decision": "SKIPPED", "status": "SKIPPED",
+                            "reason": revalidation.get("reason"),
+                        })
+                        continue
+                    plan = revalidation.get("plan", plan)
                     result = self.engine.evaluate(plan)
 
                     decision = result.get("decision")

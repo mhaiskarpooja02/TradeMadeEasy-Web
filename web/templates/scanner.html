@@ -2,11 +2,34 @@
 
 {% block content %}
 <section class="panel">
-    <h2>Initial Scan and Decision Preparation</h2>
+    <div class="scanner-heading">
+        <div>
+            <h2>Initial Scan and Decision Preparation</h2>
+            <p class="note">
+                Run the existing Stage 1 scan. Eligible completed runs continue
+                through the existing DecisionRunner integration.
+            </p>
+        </div>
+        <div class="scanner-actions">
+            <button
+                id="start-scan-button"
+                class="scanner-start-button"
+                type="button"
+                {% if not scan.show_start_scan %}hidden{% endif %}
+                {% if scan.operation_active %}disabled{% endif %}
+                onclick="startInitialScan()"
+                aria-describedby="scan-action-description"
+            >
+                Run Initial Scan
+            </button>
+            <span id="scan-action-description" class="scanner-action-description">
+                PAPER-safe · No orders are submitted
+            </span>
+        </div>
+    </div>
     <p class="note">
-        Run Initial Scan, wait for it to finish, then explicitly run
-        DecisionRunner against current persisted Watchlist and swing plans.
-        This page prepares READY trades and never submits entry orders.
+        Review the current scan and DecisionRunner results below. This page
+        prepares READY trades and never submits entry orders.
     </p>
 
     <div class="kpis">
@@ -15,9 +38,6 @@
         <div class="panel"><small>Operation status</small><h2 id="operation-status">{{ scan.operation_status }}</h2></div>
     </div>
 
-    <button id="start-scan-button" type="button" onclick="startInitialScan()">
-        Run Initial Scan
-    </button>
     <button id="retry-decisions-button" type="button" onclick="retryDecisions()">
         Run DecisionRunner
     </button>
@@ -141,14 +161,13 @@ function renderScanStatus(data) {
     setText("ready-trades-created", decision.ready_trades_created || 0, "0");
     setText("decision-errors-count", decision.failed || 0, "0");
 
-    const active = scanRequestPending ||
-        data.operation_status === "RUNNING" ||
-        data.decision_status === "RUNNING";
-    const decisionPending =
-        ["COMPLETED", "PARTIAL"].includes(data.scan_status) &&
-        ["NOT_STARTED", "FAILED", "PARTIAL"].includes(data.decision_status);
-    document.getElementById("start-scan-button").disabled =
-        active || decisionPending;
+    const startButton = document.getElementById("start-scan-button");
+    const stage1Active = data.stage1_active === true;
+    startButton.hidden =
+        data.daily_scan_available !== true && !stage1Active;
+    startButton.disabled =
+        scanRequestPending || data.operation_active === true;
+    const active = scanRequestPending || data.operation_active === true;
     document.getElementById("retry-decisions-button").disabled = active ||
         !["COMPLETED", "PARTIAL"].includes(data.scan_status) ||
         data.decision_status === "COMPLETED";
@@ -221,7 +240,7 @@ async function refreshScanStatus() {
 document.getElementById("retry-decisions-button").disabled =
     {{ "true" if scan.operation_status == "RUNNING" or scan.decision_status == "RUNNING" or scan.scan_status not in ("COMPLETED", "PARTIAL") or scan.decision_status == "COMPLETED" else "false" }};
 document.getElementById("start-scan-button").disabled =
-    {{ "true" if scan.operation_status == "RUNNING" or scan.decision_status == "RUNNING" or (scan.scan_status in ("COMPLETED", "PARTIAL") and scan.decision_status in ("NOT_STARTED", "FAILED", "PARTIAL")) else "false" }};
+    {{ "true" if scan.operation_active else "false" }};
 setInterval(refreshScanStatus, 3000);
 </script>
 {% endblock %}
