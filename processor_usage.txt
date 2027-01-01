@@ -1,2 +1,0 @@
-core\daily_scanner.py:52:        self.market_data_processor = MarketDataProcessor(
-testpy\run_all_checks.py:1363:    processor = MarketDataProcessor(

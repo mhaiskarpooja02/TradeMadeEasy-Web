@@ -1,0 +1,256 @@
+{
+  "backup_path": "C:\\Project\\TradeMadeEasy_Web\\reset_backups\\paper_baseline_20261225_093255",
+  "pre_reset_counts": {
+    "tradefriend_algo.db": {
+      "swing_trade_plans": 39,
+      "tradefriend_watchlist": 39,
+      "tradefriend_workflow_runs": 0
+    },
+    "tradefriend_broker_trades.db": {
+      "tradefriend_broker_trades": 1743
+    },
+    "tradefriend_dhan_instrument.db": {
+      "tradefriend_dhan_instrument": 0
+    },
+    "tradefriend_order_audit.db": {
+      "tradefriend_order_audit": 1064
+    },
+    "tradefriend_order_config.db": {
+      "tradefriend_order_config": 1
+    },
+    "tradefriend_orders.db": {
+      "tradefriend_orders": 16
+    },
+    "tradefriend_realized_pnl.db": {
+      "tradefriend_realized_pnl": 562
+    },
+    "tradefriend_settings.db": {
+      "tradefriend_order_capital": 4,
+      "tradefriend_settings": 1
+    },
+    "tradefriend_stocmaster.db": {
+      "tradefriend_stocmaster": 1640
+    },
+    "tradefriend_trade_history.db": {
+      "tradefriend_trade_history": 93
+    },
+    "tradefriend_trades.db": {
+      "tradefriend_applied_order_fills": 4,
+      "tradefriend_trades": 9
+    }
+  },
+  "post_reset_counts": {
+    "tradefriend_algo.db": {
+      "swing_trade_plans": 0,
+      "tradefriend_watchlist": 0,
+      "tradefriend_workflow_runs": 0
+    },
+    "tradefriend_broker_trades.db": {
+      "tradefriend_broker_trades": 0
+    },
+    "tradefriend_dhan_instrument.db": {
+      "tradefriend_dhan_instrument": 0
+    },
+    "tradefriend_order_audit.db": {
+      "tradefriend_order_audit": 0
+    },
+    "tradefriend_order_config.db": {
+      "tradefriend_order_config": 1
+    },
+    "tradefriend_orders.db": {
+      "tradefriend_orders": 0
+    },
+    "tradefriend_realized_pnl.db": {
+      "tradefriend_realized_pnl": 0
+    },
+    "tradefriend_settings.db": {
+      "tradefriend_order_capital": 0,
+      "tradefriend_settings": 1
+    },
+    "tradefriend_stocmaster.db": {
+      "tradefriend_stocmaster": 1640
+    },
+    "tradefriend_trade_history.db": {
+      "tradefriend_trade_history": 0
+    },
+    "tradefriend_trades.db": {
+      "tradefriend_applied_order_fills": 0,
+      "tradefriend_trades": 0
+    }
+  },
+  "deletion_order": [
+    [
+      "tradefriend_settings.db",
+      "tradefriend_order_capital"
+    ],
+    [
+      "tradefriend_trades.db",
+      "tradefriend_applied_order_fills"
+    ],
+    [
+      "tradefriend_order_audit.db",
+      "tradefriend_order_audit"
+    ],
+    [
+      "tradefriend_broker_trades.db",
+      "tradefriend_broker_trades"
+    ],
+    [
+      "tradefriend_orders.db",
+      "tradefriend_orders"
+    ],
+    [
+      "tradefriend_realized_pnl.db",
+      "tradefriend_realized_pnl"
+    ],
+    [
+      "tradefriend_trade_history.db",
+      "tradefriend_trade_history"
+    ],
+    [
+      "tradefriend_trades.db",
+      "tradefriend_trades"
+    ],
+    [
+      "tradefriend_algo.db",
+      "swing_trade_plans"
+    ],
+    [
+      "tradefriend_algo.db",
+      "tradefriend_watchlist"
+    ],
+    [
+      "tradefriend_algo.db",
+      "tradefriend_workflow_runs"
+    ]
+  ],
+  "preserved_tables_verified": {
+    "tradefriend_algo.db": [],
+    "tradefriend_broker_trades.db": [],
+    "tradefriend_dhan_instrument.db": [
+      "tradefriend_dhan_instrument"
+    ],
+    "tradefriend_order_audit.db": [],
+    "tradefriend_order_config.db": [
+      "tradefriend_order_config"
+    ],
+    "tradefriend_orders.db": [],
+    "tradefriend_realized_pnl.db": [],
+    "tradefriend_settings.db": [
+      "tradefriend_settings"
+    ],
+    "tradefriend_stocmaster.db": [
+      "tradefriend_stocmaster"
+    ],
+    "tradefriend_trade_history.db": [],
+    "tradefriend_trades.db": []
+  },
+  "sqlite_checks": {
+    "tradefriend_algo.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_broker_trades.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_dhan_instrument.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_order_audit.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_order_config.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_orders.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_realized_pnl.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_settings.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_stocmaster.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_trade_history.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    },
+    "tradefriend_trades.db": {
+      "integrity_check": [
+        [
+          "ok"
+        ]
+      ],
+      "foreign_key_check": []
+    }
+  },
+  "morning_confirmation_state": {},
+  "report_directories_cleared": [
+    "reports/output/2026-12-23",
+    "reports/output/2026-12-24"
+  ],
+  "post_reset_database_sha256": {
+    "tradefriend_algo.db": "63c0cb193a2fffbca06a56d1ab93659541a38dc7af030cefd74fe00e1afa5abc",
+    "tradefriend_broker_trades.db": "002ef6b79082063ed26060a8e49e7d66558cad351eacdf2d42f9b283bde37897",
+    "tradefriend_dhan_instrument.db": "12e11fd28644235070cc7282c454a7235a19f118f5463421feddd9ca40156be1",
+    "tradefriend_order_audit.db": "f377a2f6454978b5d985b2ab595dfd59afe5ad629dea2b42f40dc5d589368162",
+    "tradefriend_order_config.db": "c9e7fef621d3a6279ecd87d4831676f4e2e0966b95efff425f136750d9a140ee",
+    "tradefriend_orders.db": "ca0c1b2b04269e65040fe43c5a83af5d92e8ef2bb230052611afaca9aa40da5e",
+    "tradefriend_realized_pnl.db": "0453d45c2fdec636e424a578d55bd3798eccb0b08853f074e9bb2d3b7b639f8b",
+    "tradefriend_settings.db": "1e2f00f04dc35909fd8d2f37d5af1bd5f0c38c4ad01c0fe8a6ad19c90b5e6fcf",
+    "tradefriend_stocmaster.db": "fb7b3af0fff4906b43a411326c9beef6f41ffd0cd319a41a69634214c6fdd075",
+    "tradefriend_trade_history.db": "b25cbe634828bd72c61882f07963b936c1091f81d0ee994728ef5074611f5f53",
+    "tradefriend_trades.db": "185efd3d5244eb84618858cf6a312a383169e09954c95359f1aca57c930ecb68"
+  }
+}

@@ -2,6 +2,7 @@
 import sqlite3
 
 from config.paths import ALGO_DB
+from repositories.watchlist_schema import ensure_watchlist_decision_columns
 from utils.logger import get_logger
 
 
@@ -22,6 +23,7 @@ class WatchlistRepository:
         self.connection.execute("PRAGMA busy_timeout = 5000")
 
         self._validate_table()
+        self._ensure_decision_columns()
 
         logger.info(
             "WATCHLIST REPOSITORY | Initialized | DB=%s",
@@ -48,16 +50,21 @@ class WatchlistRepository:
             self.TABLE,
         )
 
-    def upsert(self, symbol, strategy, bias, score):
+    def _ensure_decision_columns(self):
+        with self.connection:
+            ensure_watchlist_decision_columns(self.connection)
+
+    def upsert(self, symbol, strategy, bias, score, swing_plan_id=None):
         symbol = str(symbol).strip().upper()
 
         logger.info(
             "WATCHLIST REPOSITORY | Upsert requested | "
-            "Symbol=%s | Strategy=%s | Bias=%s | Score=%s",
+            "Symbol=%s | Strategy=%s | Bias=%s | Score=%s | Plan ID=%s",
             symbol,
             strategy,
             bias,
             score,
+            swing_plan_id,
         )
 
         if not symbol:
@@ -65,32 +72,52 @@ class WatchlistRepository:
 
         try:
             with self.connection:
-                self.connection.execute(
+                existing = self.connection.execute(
                     """
-                    INSERT INTO tradefriend_watchlist (
-                        symbol, strategy, bias, score,
-                        scanned_on, status
-                    )
-                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'WATCH')
-                    ON CONFLICT(symbol) DO UPDATE SET
-                        strategy = excluded.strategy,
-                        bias = excluded.bias,
-                        score = excluded.score,
-                        scanned_on = CURRENT_TIMESTAMP,
-                        status = CASE
-                            WHEN tradefriend_watchlist.status = 'TRIGGERED'
-                            THEN 'TRIGGERED'
-                            ELSE 'WATCH'
-                        END
+                    SELECT id, status
+                    FROM tradefriend_watchlist
+                    WHERE UPPER(symbol) = ? AND swing_plan_id IS ?
+                    LIMIT 1
                     """,
-                    (symbol, strategy, bias, score),
-                )
+                    (symbol, swing_plan_id),
+                ).fetchone()
+                if existing is None:
+                    self.connection.execute(
+                        """
+                        INSERT INTO tradefriend_watchlist (
+                            symbol, strategy, bias, score,
+                            scanned_on, status, swing_plan_id
+                        )
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'WATCH', ?)
+                        """,
+                        (symbol, strategy, bias, score, swing_plan_id),
+                    )
+                elif str(existing["status"] or "").strip().upper() != "ARCHIVED":
+                    self.connection.execute(
+                        """
+                        UPDATE tradefriend_watchlist
+                        SET strategy = ?, bias = ?, score = ?,
+                            scanned_on = CURRENT_TIMESTAMP,
+                            status = CASE
+                                WHEN UPPER(COALESCE(status, '')) = 'APPROVED'
+                                THEN status ELSE 'WATCH' END,
+                            decision_reason = CASE
+                                WHEN UPPER(COALESCE(status, '')) IN ('REJECTED', 'EXPIRED')
+                                THEN NULL ELSE decision_reason END,
+                            decision_at = CASE
+                                WHEN UPPER(COALESCE(status, '')) IN ('REJECTED', 'EXPIRED')
+                                THEN NULL ELSE decision_at END
+                        WHERE id = ?
+                        """,
+                        (strategy, bias, score, existing["id"]),
+                    )
 
             logger.info(
                 "WATCHLIST REPOSITORY | Upsert successful | "
-                "Symbol=%s | Score=%s",
+                "Symbol=%s | Score=%s | Plan ID=%s",
                 symbol,
                 score,
+                swing_plan_id,
             )
 
             return True
@@ -113,6 +140,7 @@ class WatchlistRepository:
             strategy=row.get("strategy"),
             bias=row.get("bias"),
             score=row.get("score"),
+            swing_plan_id=row.get("swing_plan_id"),
         )
 
     def fetch_all(self):
@@ -153,13 +181,13 @@ class WatchlistRepository:
             """
             SELECT symbol
             FROM tradefriend_watchlist
-            WHERE status = 'WATCH'
+            WHERE UPPER(COALESCE(status, '')) IN ('WATCH', 'APPROVED')
             ORDER BY score DESC
             """
         ).fetchall()
 
         logger.info(
-            "WATCHLIST REPOSITORY | WATCH symbols fetched | Count=%s",
+            "WATCHLIST REPOSITORY | Active opportunity symbols fetched | Count=%s",
             len(rows),
         )
 
@@ -170,14 +198,15 @@ class WatchlistRepository:
             cursor = self.connection.execute(
                 """
                 UPDATE tradefriend_watchlist
-                SET status = 'TRIGGERED'
+                SET status = 'APPROVED'
                 WHERE symbol = ?
+                  AND UPPER(COALESCE(status, '')) != 'ARCHIVED'
                 """,
                 (symbol,),
             )
 
         logger.info(
-            "WATCHLIST REPOSITORY | Mark triggered | "
+            "WATCHLIST REPOSITORY | Mark approved | "
             "Symbol=%s | Updated=%s",
             symbol,
             cursor.rowcount > 0,
@@ -185,24 +214,73 @@ class WatchlistRepository:
 
         return cursor.rowcount > 0
 
-    def delete_untriggered_older_than(self, cutoff):
+    def archive_for_plan(self, swing_plan_id):
+        """Archive only the Watchlist row explicitly linked to this plan."""
+        if swing_plan_id is None:
+            return False
         with self.connection:
             cursor = self.connection.execute(
                 """
-                DELETE FROM tradefriend_watchlist
-                WHERE status != 'TRIGGERED'
-                  AND scanned_on < ?
+                UPDATE tradefriend_watchlist
+                SET status = 'ARCHIVED'
+                WHERE swing_plan_id = ?
+                  AND UPPER(COALESCE(status, '')) != 'ARCHIVED'
                 """,
-                (cutoff,),
+                (int(swing_plan_id),),
             )
+        return cursor.rowcount == 1
 
-        logger.info(
-            "WATCHLIST REPOSITORY | Old untriggered entries deleted | "
-            "Count=%s",
-            cursor.rowcount,
-        )
+    def fetch_by_symbol(self, symbol):
+        normalized_symbol = str(symbol or "").strip().upper()
+        row = self.connection.execute(
+            """
+            SELECT *
+            FROM tradefriend_watchlist
+            WHERE UPPER(symbol) = ?
+            ORDER BY CASE
+                WHEN UPPER(COALESCE(status, '')) IN ('WATCH', 'APPROVED')
+                THEN 0 ELSE 1 END,
+                id DESC
+            LIMIT 1
+            """,
+            (normalized_symbol,),
+        ).fetchone()
+        return dict(row) if row else None
 
-        return cursor.rowcount
+    def delete_if_unchanged(
+        self,
+        symbol,
+        status,
+        scanned_on,
+        decision_at,
+        decision_reason,
+    ):
+        query = """
+            DELETE FROM tradefriend_watchlist
+            WHERE id = (
+                SELECT id
+                FROM tradefriend_watchlist
+                WHERE UPPER(symbol) = ?
+                  AND UPPER(COALESCE(status, '')) = ?
+                  AND scanned_on IS ?
+                  AND decision_at IS ?
+                  AND decision_reason IS ?
+                ORDER BY id DESC
+                LIMIT 1
+            )
+        """
+        with self.connection:
+            cursor = self.connection.execute(
+                query,
+                (
+                    str(symbol or "").strip().upper(),
+                    str(status or "").strip().upper(),
+                    scanned_on,
+                    decision_at,
+                    decision_reason,
+                ),
+            )
+        return cursor.rowcount == 1
 
     def reset_all(self):
         with self.connection:

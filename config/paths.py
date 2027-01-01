@@ -7,7 +7,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = PROJECT_ROOT / "config"
 CORE_DIR = PROJECT_ROOT / "core"
 DATABASE_DIR = PROJECT_ROOT / "dbdata"
-MASTERDATA_DIR = PROJECT_ROOT / "Masterdata"
 LOG_DIR = PROJECT_ROOT / "logs"
 REPORT_DIR = PROJECT_ROOT / "reports"
 REPORT_OUTPUT_DIR = REPORT_DIR / "output"
@@ -24,11 +23,6 @@ SETTINGS_DB = DATABASE_DIR / "tradefriend_settings.db"
 STOCK_MASTER_DB = DATABASE_DIR / "tradefriend_stocmaster.db"
 TRADES_DB = DATABASE_DIR / "tradefriend_trades.db"
 TRADE_HISTORY_DB = DATABASE_DIR / "tradefriend_trade_history.db"
-
-# Master data files
-SCRIP_MASTER_CSV = MASTERDATA_DIR / "api-scrip-master-detailed.csv"
-NSE_EQUITY_JSON = MASTERDATA_DIR / "NSEEQTYdata.json"
-SYMBOL_NAME_MASTER_JSON = MASTERDATA_DIR / "symbolnamemaster.json"
 
 # Runtime output paths
 LOG_FILE = LOG_DIR / "trade_made_easy.log"

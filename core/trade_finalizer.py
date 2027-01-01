@@ -2,6 +2,7 @@
 from datetime import datetime
 
 from utils.logger import get_logger
+from repositories.watchlist_repository import WatchlistRepository
 
 
 class TradeFinalizer:
@@ -53,11 +54,9 @@ class TradeFinalizer:
                 "Trade finalization currently supports BUY trades only."
             )
 
-        quantity = int(
-            trade.get("initial_qty")
-            or trade.get("qty")
-            or 0
-        )
+        # qty is the confirmed cumulative entry quantity. initial_qty is
+        # only the planned quantity and may be larger after a partial entry.
+        quantity = int(trade.get("qty") or trade.get("initial_qty") or 0)
         entry = float(trade.get("entry") or 0)
         realized_pnl = round(
             float(trade.get("realized_pnl") or 0),
@@ -128,6 +127,21 @@ class TradeFinalizer:
         history_id = self.trade_history_repo.archive_trade(
             history_trade
         )
+
+        try:
+            watchlist_repo = WatchlistRepository()
+            try:
+                watchlist_repo.archive_for_plan(trade.get("swing_plan_id"))
+            finally:
+                watchlist_repo.close()
+        except Exception:
+            # History remains authoritative and idempotent; a transient
+            # Watchlist database lock must not make a completed trade retry
+            # its accounting.
+            self.logger.exception(
+                "Could not archive Watchlist for completed trade %s.",
+                trade_id,
+            )
 
         self.logger.info(
             "Trade archived: trade=%s history=%s "

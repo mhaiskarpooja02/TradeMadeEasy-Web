@@ -25,7 +25,7 @@ class MarketDataProcessor:
         )
 
     @staticmethod
-    def _normalize_candle(row):
+    def _normalize_candle(row, preserve_intraday=False):
 
         try:
             if isinstance(row, dict):
@@ -60,11 +60,24 @@ class MarketDataProcessor:
                 return None
 
             if isinstance(raw_timestamp, datetime):
-                timestamp = raw_timestamp.strftime("%Y-%m-%d")
+                timestamp = (
+                    raw_timestamp.isoformat()
+                    if preserve_intraday
+                    else raw_timestamp.strftime("%Y-%m-%d")
+                )
             else:
-                timestamp = str(raw_timestamp).strip()[:10]
+                timestamp_text = str(raw_timestamp).strip()
+                if preserve_intraday and len(timestamp_text) > 10:
+                    timestamp = datetime.fromisoformat(
+                        timestamp_text.replace("Z", "+00:00")
+                    ).isoformat()
+                else:
+                    timestamp = timestamp_text[:10]
 
-            datetime.strptime(timestamp, "%Y-%m-%d")
+            if preserve_intraday:
+                datetime.fromisoformat(timestamp)
+            else:
+                datetime.strptime(timestamp, "%Y-%m-%d")
 
             candle = {
                 "timestamp": timestamp,
@@ -181,13 +194,33 @@ class MarketDataProcessor:
                 symbol,
             )
 
-            raw_data = self.market_data_provider.get_historical_data(
-                exchange="NSE",
-                symbol_token=resolved["symbol_token"],
-                interval=self.INTERVAL,
-                from_date=start_date,
-                to_date=end_date,
-            )
+            if getattr(
+                self.market_data_provider,
+                "accepts_resolved_symbol",
+                False,
+            ):
+                stock_token = str(stock.get("token") or "").strip()
+                if stock_token and stock_token != resolved["symbol_token"]:
+                    raise RuntimeError(
+                        f"Stock-master token does not match the resolved "
+                        f"instrument for {symbol}."
+                    )
+                raw_data = self.market_data_provider.get_historical_data(
+                    symbol=symbol,
+                    exchange="NSE",
+                    symbol_token=stock_token or resolved["symbol_token"],
+                    interval=self.INTERVAL,
+                    from_date=start_date,
+                    to_date=end_date,
+                )
+            else:
+                raw_data = self.market_data_provider.get_historical_data(
+                    exchange="NSE",
+                    symbol_token=resolved["symbol_token"],
+                    interval=self.INTERVAL,
+                    from_date=start_date,
+                    to_date=end_date,
+                )
 
         if not isinstance(raw_data, list):
             logger.error(
@@ -266,3 +299,89 @@ class MarketDataProcessor:
         )
 
         return candles
+
+    def fetch_historical_candles(
+        self,
+        stock,
+        interval,
+        from_date,
+        to_date,
+    ):
+        """Fetch normalized daily or intraday candles for one resolved stock."""
+        symbol = str(stock.get("symbol") or "").strip().upper()
+        if not symbol:
+            raise ValueError("Stock record must contain a symbol.")
+
+        interval_key = str(interval or "").strip().upper().replace("-", "_")
+        intervals = {
+            "ONE_DAY": "ONE_DAY",
+            "DAILY": "ONE_DAY",
+            "1D": "ONE_DAY",
+            "FIVE_MINUTE": "FIVE_MINUTE",
+            "5_MINUTE": "FIVE_MINUTE",
+            "5MINUTE": "FIVE_MINUTE",
+            "5M": "FIVE_MINUTE",
+        }
+        if interval_key not in intervals:
+            raise ValueError(
+                "Supported intervals are ONE_DAY and FIVE_MINUTE."
+            )
+        api_interval = intervals[interval_key]
+
+        resolved = self.symbol_resolver.resolve(symbol)
+        if not resolved:
+            raise RuntimeError(
+                f"Could not resolve an active instrument for {symbol}."
+            )
+        token = str(resolved.get("symbol_token") or "").strip()
+        if not token.isdigit():
+            raise RuntimeError(
+                f"Resolved instrument token is invalid for {symbol}."
+            )
+        stock_token = str(stock.get("token") or "").strip()
+        if not stock_token.isdigit() or stock_token != token:
+            raise RuntimeError(
+                f"Nifty 500 stock token does not match the resolved "
+                f"instrument for {symbol}."
+            )
+        if not getattr(
+            self.market_data_provider,
+            "accepts_resolved_symbol",
+            False,
+        ):
+            raise TypeError(
+                "The configured historical provider does not accept "
+                "resolved symbols and tokens."
+            )
+
+        raw_data = self.market_data_provider.get_historical_data(
+            symbol=symbol,
+            exchange="NSE",
+            symbol_token=stock_token,
+            interval=api_interval,
+            from_date=from_date,
+            to_date=to_date,
+        )
+        if not isinstance(raw_data, list):
+            raise RuntimeError(
+                f"Invalid historical response for {symbol}."
+            )
+
+        preserve_intraday = api_interval != "ONE_DAY"
+        normalized = [
+            candle
+            for row in raw_data
+            if (
+                candle := self._normalize_candle(
+                    row,
+                    preserve_intraday=preserve_intraday,
+                )
+            )
+        ]
+        normalized.sort(key=lambda candle: candle["timestamp"])
+
+        unique = {}
+        for candle in normalized:
+            unique[candle["timestamp"]] = candle
+
+        return list(unique.values())

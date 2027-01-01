@@ -1,8 +1,4 @@
 
-import json
-from datetime import datetime
-
-from config.paths import PROJECT_ROOT
 from config.trading_config import MORNING_CONFIRM_TIMES
 from repositories.trade_repository import TradeRepository
 from utils.logger import get_logger
@@ -16,10 +12,6 @@ logger = get_logger(__name__)
 
 
 class MorningConfirmation:
-    STATE_FILE = (
-        PROJECT_ROOT / "dbdata" / "morning_confirmation_state.json"
-    )
-
     def __init__(self, trade_repo=None):
         self.trade_repo = trade_repo or TradeRepository()
 
@@ -29,26 +21,6 @@ class MorningConfirmation:
                 return f"{hour:02d}:{minute:02d}"
 
         return None
-
-    def _load_state(self):
-        if not self.STATE_FILE.exists():
-            return {}
-
-        try:
-            with self.STATE_FILE.open("r", encoding="utf-8") as file:
-                state = json.load(file)
-
-            return state if isinstance(state, dict) else {}
-
-        except (OSError, json.JSONDecodeError):
-            logger.exception("Could not load morning confirmation state")
-            raise
-
-    def _save_state(self, state):
-        self.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-        with self.STATE_FILE.open("w", encoding="utf-8") as file:
-            json.dump(state, file, indent=2)
 
     def run(self, now=None):
         now = now or current_market_time()
@@ -65,13 +37,6 @@ class MorningConfirmation:
 
         if slot is None:
             return {"status": "NOT_SCHEDULED"}
-
-        run_key = f"{now.date().isoformat()}_{slot}"
-
-        state = self._load_state()
-
-        if state.get(run_key):
-            return {"status": "ALREADY_COMPLETED"}
 
         trades = self.trade_repo.fetch_ready_trades()
 
@@ -93,14 +58,6 @@ class MorningConfirmation:
                     trade_id,
                 )
                 raise
-
-        state[run_key] = {
-            "completed_at": now.isoformat(),
-            "confirmed": confirmed,
-            "skipped": skipped,
-        }
-
-        self._save_state(state)
 
         result = {
             "status": "COMPLETED",

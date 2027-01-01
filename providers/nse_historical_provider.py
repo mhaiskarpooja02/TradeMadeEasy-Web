@@ -15,6 +15,10 @@ class NSEHistoricalProvider:
     CHUNK_MONTHS = 1
     MAX_CHUNKS = 18
     REQUEST_DELAY_SECONDS = 1.0
+    MAX_RETRIES = 3
+    RETRY_BACKOFF_SECONDS = 1.0
+    MAX_RETRY_DELAY_SECONDS = 8.0
+    CHUNK_TIMEOUT_SECONDS = 30.0
 
     def __init__(self, client=None, request_delay_seconds=None):
         self.client = client or NSEMCPClient()
@@ -185,21 +189,183 @@ class NSEHistoricalProvider:
         except (KeyError, TypeError, ValueError):
             return None
 
-    async def _fetch_chunk(self, symbol, end_date):
+    @staticmethod
+    def _flatten_exception(error):
+        exceptions = getattr(error, "exceptions", None)
+        if exceptions:
+            flattened = []
+            for child in exceptions:
+                flattened.extend(
+                    NSEHistoricalProvider._flatten_exception(child)
+                )
+            return flattened
+        return [error]
 
-        result = await self.client.call_tool(
-            "bhavcopy",
-            "get_stock_history",
-            {
-                "symbol": symbol,
-                "months": self.CHUNK_MONTHS,
-                "endDate": end_date,
-            },
+    @classmethod
+    def _root_cause(cls, error):
+        leaves = cls._flatten_exception(error)
+        for leaf in leaves:
+            if leaf.__class__.__name__ not in (
+                "ExceptionGroup",
+                "BaseExceptionGroup",
+            ):
+                return leaf
+        return error
+
+    @classmethod
+    def _is_permanent_request_error(cls, error):
+        if isinstance(error, BaseException):
+            text = str(error).lower()
+        else:
+            text = str(error).lower()
+
+        permanent_markers = (
+            "invalid symbol",
+            "symbol not found",
+            "unknown symbol",
+            "invalid request",
+            "bad request",
+            "parameter",
+            "invalid json",
+            "invalid nse mcp response",
+            "no historical response content",
+            "unexpected nse historical",
         )
+        return any(marker in text for marker in permanent_markers)
 
-        payload = self._decode_result(result)
+    @classmethod
+    def _is_transient_connection_error(cls, error):
+        root = cls._root_cause(error)
+        if isinstance(root, (TimeoutError, ConnectionError)):
+            return True
 
-        return self._extract_records(payload)
+        if root.__class__.__name__ in (
+            "ConnectError",
+            "ConnectTimeout",
+            "ReadTimeout",
+            "WriteTimeout",
+            "PoolTimeout",
+            "RemoteProtocolError",
+            "NetworkError",
+            "ProtocolError",
+            "gaierror",
+        ):
+            return True
+
+        text = str(root).lower()
+        transient_markers = (
+            "getaddrinfo",
+            "errno 11001",
+            "name or service not known",
+            "temporary failure",
+            "connection reset",
+            "connection refused",
+            "connection aborted",
+            "timed out",
+            "timeout",
+            "network is unreachable",
+            "server disconnected",
+            "remote disconnected",
+            "service unavailable",
+            "temporarily unavailable",
+            "bad gateway",
+            "gateway timeout",
+            "502",
+            "503",
+            "504",
+        )
+        return any(marker in text for marker in transient_markers)
+
+    async def _fetch_chunk(self, symbol, end_date):
+        arguments = {
+            "symbol": symbol,
+            "months": self.CHUNK_MONTHS,
+            "endDate": end_date,
+        }
+
+        for attempt in range(self.MAX_RETRIES + 1):
+            try:
+                result = await asyncio.wait_for(
+                    self.client.call_tool(
+                        "bhavcopy",
+                        "get_stock_history",
+                        arguments,
+                    ),
+                    timeout=self.CHUNK_TIMEOUT_SECONDS,
+                )
+
+                if result.get("isError") or result.get("is_error"):
+                    error_text = str(result.get("content") or "")
+                    if self._is_permanent_request_error(error_text):
+                        raise RuntimeError(
+                            f"Permanent NSE historical request error for "
+                            f"{symbol}: {error_text}"
+                        )
+
+                payload = self._decode_result(result)
+                records, next_end_date = self._extract_records(payload)
+
+                if attempt:
+                    logger.info(
+                        "NSE MCP retry succeeded | Symbol: %s | "
+                        "End date: %s | Attempt: %s/%s",
+                        symbol,
+                        end_date,
+                        attempt + 1,
+                        self.MAX_RETRIES + 1,
+                    )
+
+                return records, next_end_date
+
+            except Exception as exc:
+                if self._is_permanent_request_error(exc):
+                    logger.warning(
+                        "NSE historical permanent request error | "
+                        "Symbol: %s | Date range end: %s | Root: %s",
+                        symbol,
+                        end_date,
+                        str(exc),
+                    )
+                    raise
+
+                if not self._is_transient_connection_error(exc):
+                    raise
+
+                if attempt >= self.MAX_RETRIES:
+                    root = self._root_cause(exc)
+                    logger.warning(
+                        "NSE historical retry exhausted | Symbol: %s | "
+                        "Date range end: %s | Attempts: %s | Root: %s: %s",
+                        symbol,
+                        end_date,
+                        attempt + 1,
+                        root.__class__.__name__,
+                        str(root),
+                    )
+                    raise RuntimeError(
+                        f"NSE MCP connection failed for {symbol} "
+                        f"after {attempt + 1} attempts "
+                        f"({root.__class__.__name__}: {str(root)})"
+                    ) from exc
+
+                delay = min(
+                    self.RETRY_BACKOFF_SECONDS * (2 ** attempt),
+                    self.MAX_RETRY_DELAY_SECONDS,
+                )
+                root = self._root_cause(exc)
+                logger.warning(
+                    "NSE historical retry scheduled | Symbol: %s | "
+                    "Date range end: %s | Attempt: %s/%s | "
+                    "Retry in %.1fs | Root: %s: %s",
+                    symbol,
+                    end_date,
+                    attempt + 2,
+                    self.MAX_RETRIES + 1,
+                    delay,
+                    root.__class__.__name__,
+                    str(root),
+                )
+                await asyncio.sleep(delay)
 
 
     async def _fetch_history(
@@ -278,6 +444,15 @@ class NSEHistoricalProvider:
         if not collected:
             raise RuntimeError(
                 f"No valid EQ historical candles returned for {symbol}."
+            )
+
+        collected_dates = [self._to_date(key) for key in collected]
+        if min(collected_dates) > from_date:
+            raise RuntimeError(
+                f"Incomplete NSE historical data for {symbol}. "
+                f"Expected {from_date} to {to_date}; "
+                f"collected {min(collected_dates)} to "
+                f"{max(collected_dates)}."
             )
 
         return [

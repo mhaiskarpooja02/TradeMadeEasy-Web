@@ -110,6 +110,12 @@ class TradeMonitor:
             else trade.get("qty") or 0
         )
         booked_qty = int(trade.get("partial_booked_qty") or 0)
+        adverse_filled_qty = 0
+        fetch_adverse = getattr(self.trade_repo, "fetch_adverse_reduction", None)
+        if callable(fetch_adverse):
+            adverse_state = fetch_adverse(trade["id"])
+            if adverse_state:
+                adverse_filled_qty = int(adverse_state.get("filled_qty") or 0)
 
         if min(entry, initial_sl, target, initial_qty, remaining_qty) <= 0:
             raise ValueError("Invalid trade price or quantity.")
@@ -189,18 +195,18 @@ class TradeMonitor:
 
             completed_stages = booked_qty // quarter_qty
 
-            if remaining_qty != initial_qty - booked_qty:
+            if remaining_qty != initial_qty - booked_qty - adverse_filled_qty:
                 raise ValueError(
-                    "Remaining quantity does not match booked quantity."
+                    "Remaining quantity does not match confirmed exits."
                 )
 
         else:
             # Existing positions created before the four-stage plan
             # continue using the previous 1R partial-booking behavior.
             if booked_qty > 0:
-                if remaining_qty != initial_qty - booked_qty:
+                if remaining_qty != initial_qty - booked_qty - adverse_filled_qty:
                     raise ValueError(
-                        "Remaining quantity does not match booked quantity."
+                        "Remaining quantity does not match confirmed exits."
                     )
 
             risk_per_share = abs(entry - initial_sl)
@@ -224,30 +230,27 @@ class TradeMonitor:
                 if quarter_plan else "STOP_LOSS"
             )
 
-        elif quarter_plan and completed_stages < 3:
-            next_stage = completed_stages + 1
-            required_progress = next_stage * 0.25
-
-            if progress >= required_progress:
-                reason = self._stage_reason(next_stage)
-
-                partial_booking = {
-                    "action": "PARTIAL_BOOK",
-                    "quantity": quarter_qty,
-                    "price": ltp,
-                    "target_progress": round(
-                        required_progress * 100,
-                        2,
-                    ),
-                    "actual_target_progress": round(
-                        progress * 100,
-                        2,
-                    ),
-                    "stage": next_stage,
-                    "reason": reason,
-                }
-
-                exit_signal = reason
+        elif quarter_plan and progress >= 0.50:
+            claim_milestone = getattr(
+                self.trade_repo, "claim_profit_milestone", None
+            )
+            claimed = (
+                claim_milestone(trade["id"], 50)
+                if callable(claim_milestone) else True
+            )
+            if claimed:
+                quantity = remaining_qty // 2
+                if quantity > 0:
+                    partial_booking = {
+                        "action": "PROFIT_BOOKING",
+                        "quantity": quantity,
+                        "price": ltp,
+                        "target_progress": 50.0,
+                        "actual_target_progress": round(progress * 100, 2),
+                        "stage": 2,
+                        "reason": "PROFIT_BOOKING_50",
+                    }
+                    exit_signal = "PROFIT_BOOKING_50"
 
         elif (
             not quarter_plan
@@ -275,6 +278,15 @@ class TradeMonitor:
 
             exit_signal = "PARTIAL_BOOK"
 
+        adverse_reduction = None
+        if not exit_signal and side == "BUY":
+            claim = getattr(self.trade_repo, "claim_adverse_reduction", None)
+            if callable(claim):
+                adverse_reduction = claim(trade, ltp)
+                if adverse_reduction:
+                    partial_booking = adverse_reduction
+                    exit_signal = "ADVERSE_REDUCTION"
+
         full_exit_signals = {
             "INITIAL_SL_HIT",
             "BREAKEVEN_SL_HIT",
@@ -300,6 +312,7 @@ class TradeMonitor:
             "stop_loss": stop_loss,
             "completed_profit_stages": completed_stages,
             "partial_booking": partial_booking,
+            "adverse_reduction": adverse_reduction,
             "exit_signal": exit_signal,
             "status": (
                 "EXIT_REQUIRED"

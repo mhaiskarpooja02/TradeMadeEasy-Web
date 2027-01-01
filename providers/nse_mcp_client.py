@@ -130,10 +130,31 @@ class NSEMCPClient:
                         "structuredContent": structured_content,
                     }
 
-        except Exception:
-            logger.exception(
-                "NSE MCP communication failed | Server: %s | Tool: %s",
+        except Exception as exc:
+            def flatten_exception_group(error):
+                if isinstance(error, BaseExceptionGroup):
+                    return [
+                        leaf
+                        for child in error.exceptions
+                        for leaf in flatten_exception_group(child)
+                    ]
+                return [error]
+
+            leaves = flatten_exception_group(exc)
+            root_cause = next(
+                (
+                    leaf
+                    for leaf in leaves
+                    if leaf.__class__.__name__ not in ("ExceptionGroup",)
+                ),
+                exc,
+            )
+            logger.warning(
+                "NSE MCP communication failed | Server: %s | Tool: %s "
+                "| Root: %s: %s",
                 server_name,
                 tool_name,
+                root_cause.__class__.__name__,
+                str(root_cause),
             )
             raise

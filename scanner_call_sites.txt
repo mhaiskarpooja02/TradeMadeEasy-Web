@@ -1,5 +1,0 @@
-core\trade_scheduler.py:198:        scanner = DailyScanner()
-core\trade_scheduler.py:199:        return scanner.run()
-core\trade_scheduler.py:231:            runner.run()
-testpy\run_all_checks.py:1398:    scanner = DailyScanner(
-testpy\run_all_checks.py:1407:        summary = scanner.run()

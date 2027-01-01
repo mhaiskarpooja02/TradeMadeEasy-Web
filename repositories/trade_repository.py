@@ -1,6 +1,8 @@
 
 import sqlite3
 from contextlib import closing
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from config.paths import TRADES_DB
 from utils.logger import get_logger
@@ -56,6 +58,7 @@ class TradeRepository:
             "exit_proceeds": "REAL NOT NULL DEFAULT 0",
             "exit_reason": "TEXT",
             "closed_on": "TEXT",
+            "invalid_reason": "TEXT",
         }
 
         with closing(self._connect()) as conn:
@@ -85,7 +88,72 @@ class TradeRepository:
                 """
             )
 
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tradefriend_adverse_reductions (
+                    trade_id INTEGER PRIMARY KEY,
+                    swing_plan_id INTEGER NOT NULL,
+                    original_entry REAL NOT NULL,
+                    original_sl REAL NOT NULL,
+                    trigger_price REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'READY',
+                    requested_qty INTEGER NOT NULL DEFAULT 0,
+                    filled_qty INTEGER NOT NULL DEFAULT 0,
+                    order_id INTEGER,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tradefriend_profit_milestones (
+                    trade_id INTEGER NOT NULL,
+                    milestone INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'READY',
+                    order_id INTEGER,
+                    requested_qty INTEGER NOT NULL DEFAULT 0,
+                    filled_qty INTEGER NOT NULL DEFAULT 0,
+                    reached_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (trade_id, milestone)
+                )
+                """
+            )
+            existing = {
+                row[1] for row in conn.execute(
+                    "PRAGMA table_info(tradefriend_profit_milestones)"
+                ).fetchall()
+            }
+            for column, definition in (
+                ("status", "TEXT NOT NULL DEFAULT 'READY'"),
+                ("order_id", "INTEGER"),
+                ("requested_qty", "INTEGER NOT NULL DEFAULT 0"),
+                ("filled_qty", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in existing:
+                    conn.execute(
+                        f"ALTER TABLE tradefriend_profit_milestones ADD COLUMN {column} {definition}"
+                    )
+
             conn.commit()
+
+    @staticmethod
+    def _confirmed_entry_time(value):
+        timestamp = value or datetime.now(
+            ZoneInfo("Asia/Kolkata")
+        ).isoformat(timespec="seconds")
+        text = str(timestamp).strip()
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+            local_date = parsed.astimezone(
+                ZoneInfo("Asia/Kolkata")
+            ).date()
+            day = str(local_date)
+        except ValueError:
+            day = text[:10]
+        return text, day
     # Kept for compatibility with existing code/tests.
     def _ensure_atr_column(self):
         self._ensure_columns()
@@ -129,7 +197,9 @@ class TradeRepository:
             "status": trade.get("status", "READY"),
             "hold_mode": trade.get("hold_mode", 0),
             "entry_day": trade.get("entry_day"),
-            "created_on": trade.get("created_on"),
+            "created_on": trade.get("created_on") or datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).isoformat(timespec="seconds"),
             "updated_at": trade.get("updated_at"),
             "atr": trade.get("atr"),
         }
@@ -145,6 +215,310 @@ class TradeRepository:
             conn.commit()
             return cursor.lastrowid
 
+    def fetch_by_swing_plan_id(self, swing_plan_id):
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM {self.TABLE}
+                WHERE swing_plan_id = ?
+                ORDER BY id
+                """,
+                (swing_plan_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def claim_adverse_reduction(self, trade, ltp):
+        """Atomically claim one adverse reduction intent for a BUY trade."""
+        from config import trading_config
+
+        if not getattr(trading_config, "ENABLE_ADVANCED_POSITION_MANAGEMENT", False):
+            return None
+        if not trading_config.PAPER_TRADE or trading_config.LIVE_TRADING_ENABLED:
+            return None
+        if str(trade.get("side") or "").upper() != "BUY":
+            return None
+        if str(trade.get("status") or "").upper() not in {"OPEN", "PARTIAL"}:
+            return None
+
+        entry = float(trade.get("entry") or 0)
+        original_sl = float(trade.get("sl") or 0)
+        remaining = int(trade.get("remaining_qty") or 0)
+        if entry <= 0 or original_sl <= 0 or entry <= original_sl or remaining <= 0:
+            return None
+        trigger = entry - (0.5 * (entry - original_sl))
+        if float(ltp) > trigger:
+            return None
+        quantity = remaining // 2
+        if quantity <= 0:
+            return None
+
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, order_id FROM tradefriend_adverse_reductions WHERE trade_id = ?",
+                (int(trade["id"]),),
+            ).fetchone()
+            if row and str(row["status"]).upper() == "FILLED":
+                conn.commit()
+                return None
+            if row and str(row["status"]).upper() == "PENDING":
+                conn.commit()
+                return None
+            conn.execute(
+                """
+                INSERT INTO tradefriend_adverse_reductions
+                    (trade_id, swing_plan_id, original_entry, original_sl,
+                     trigger_price, status, requested_qty)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
+                ON CONFLICT(trade_id) DO UPDATE SET
+                    swing_plan_id = excluded.swing_plan_id,
+                    original_entry = excluded.original_entry,
+                    original_sl = excluded.original_sl,
+                    trigger_price = excluded.trigger_price,
+                    status = 'PENDING',
+                    requested_qty = excluded.requested_qty,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    int(trade["id"]), int(trade.get("swing_plan_id") or 0),
+                    entry, original_sl, trigger, quantity,
+                ),
+            )
+            conn.commit()
+        return {
+            "action": "ADVERSE_REDUCTION",
+            "quantity": quantity,
+            "price": float(ltp),
+            "trigger_price": trigger,
+            "reason": "ADVERSE_REDUCTION",
+        }
+
+    def attach_adverse_reduction_order(self, trade_id, order_id):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_adverse_reductions
+                   SET order_id = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE trade_id = ? AND status = 'PENDING'""",
+                (int(order_id), int(trade_id)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def release_adverse_reduction(self, trade_id):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_adverse_reductions
+                   SET status = 'REJECTED', updated_at = CURRENT_TIMESTAMP
+                   WHERE trade_id = ? AND status = 'PENDING' AND filled_qty = 0""",
+                (int(trade_id),),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def apply_adverse_reduction_fill(self, trade_id, order_id, cumulative_qty, complete=False, rejected=False):
+        status = "REJECTED" if rejected and int(cumulative_qty) == 0 else (
+            "FILLED" if complete else "PENDING"
+        )
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_adverse_reductions
+                   SET filled_qty = CASE WHEN ? > filled_qty THEN ? ELSE filled_qty END,
+                       status = ?, order_id = COALESCE(order_id, ?),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE trade_id = ?""",
+                (int(cumulative_qty), int(cumulative_qty), status,
+                 int(order_id), int(trade_id)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def fetch_adverse_reduction(self, trade_id):
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM tradefriend_adverse_reductions WHERE trade_id = ?",
+                (int(trade_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def claim_profit_milestone(self, trade_id, milestone):
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT status FROM tradefriend_profit_milestones
+                   WHERE trade_id = ? AND milestone = ?""",
+                (int(trade_id), int(milestone)),
+            ).fetchone()
+            if row and str(row[0]).upper() in ("PENDING", "PARTIALLY_FILLED", "FILLED"):
+                conn.commit()
+                return False
+            if row:
+                cursor = conn.execute(
+                    """UPDATE tradefriend_profit_milestones
+                       SET status = 'PENDING', reached_at = CURRENT_TIMESTAMP
+                       WHERE trade_id = ? AND milestone = ?""",
+                    (int(trade_id), int(milestone)),
+                )
+            else:
+                cursor = conn.execute(
+                    """INSERT INTO tradefriend_profit_milestones
+                       (trade_id, milestone, status) VALUES (?, ?, 'PENDING')""",
+                    (int(trade_id), int(milestone)),
+                )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def attach_profit_milestone_order(self, trade_id, milestone, order_id, requested_qty):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_profit_milestones
+                   SET order_id = ?, requested_qty = ?, status = 'PENDING'
+                   WHERE trade_id = ? AND milestone = ? AND status = 'PENDING'""",
+                (int(order_id), int(requested_qty), int(trade_id), int(milestone)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def release_profit_milestone(self, trade_id, milestone):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_profit_milestones
+                   SET status = 'REJECTED', order_id = NULL
+                   WHERE trade_id = ? AND milestone = ?
+                     AND status = 'PENDING' AND filled_qty = 0""",
+                (int(trade_id), int(milestone)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def apply_profit_milestone_fill(self, trade_id, milestone, order_id,
+                                    cumulative_qty, complete=False):
+        status = 'FILLED' if complete else 'PARTIALLY_FILLED'
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_profit_milestones
+                   SET filled_qty = CASE WHEN ? > filled_qty THEN ? ELSE filled_qty END,
+                       status = ?, order_id = COALESCE(order_id, ?)
+                   WHERE trade_id = ? AND milestone = ?""",
+                (int(cumulative_qty), int(cumulative_qty), status, int(order_id),
+                 int(trade_id), int(milestone)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def fetch_by_symbol(self, symbol):
+        normalized_symbol = str(symbol or "").strip().upper()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM {self.TABLE}
+                WHERE UPPER(symbol) = ?
+                ORDER BY id
+                """,
+                (normalized_symbol,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_ready_trade_for_plan(self, trade):
+        symbol = str(trade.get("symbol") or "").strip().upper()
+        swing_plan_id = trade.get("swing_plan_id")
+        if not symbol:
+            raise ValueError("Trade symbol cannot be empty.")
+        if swing_plan_id is None:
+            raise ValueError("A swing plan ID is required for a READY trade.")
+        if str(trade.get("status") or "READY").strip().upper() != "READY":
+            raise ValueError("Only READY trades can be created by this method.")
+
+        columns = (
+            "swing_plan_id", "symbol", "side", "entry", "sl",
+            "trailing_sl", "target", "qty", "initial_qty",
+            "remaining_qty", "position_value", "risk_amount",
+            "planned_entry", "first_entry_time", "confidence",
+            "status", "hold_mode", "entry_day", "created_on", "updated_at",
+            "atr",
+        )
+        values = {
+            "swing_plan_id": swing_plan_id,
+            "symbol": symbol,
+            "side": trade.get("side", "BUY"),
+            "entry": trade.get("entry"),
+            "sl": trade["sl"],
+            "trailing_sl": trade.get("trailing_sl"),
+            "target": trade["target"],
+            "qty": trade["qty"],
+            "initial_qty": trade["initial_qty"],
+            "remaining_qty": trade.get("remaining_qty", trade["qty"]),
+            "position_value": trade["position_value"],
+            "risk_amount": trade.get("risk_amount"),
+            "planned_entry": trade.get("planned_entry", trade.get("entry")),
+            "first_entry_time": trade.get("first_entry_time"),
+            "confidence": trade.get("confidence", 0),
+            "status": "READY",
+            "hold_mode": trade.get("hold_mode", 0),
+            "entry_day": trade.get("entry_day"),
+            "created_on": trade.get("created_on") or datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).isoformat(timespec="seconds"),
+            "updated_at": trade.get("updated_at"),
+            "atr": trade.get("atr"),
+        }
+
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                f"""
+                SELECT id, symbol, status
+                FROM {self.TABLE}
+                WHERE swing_plan_id = ?
+                ORDER BY id
+                """,
+                (swing_plan_id,),
+            ).fetchall()
+            if len(existing) > 1:
+                raise RuntimeError(
+                    "Multiple trades are already linked to this swing plan."
+                )
+            if existing:
+                row = existing[0]
+                if str(row["symbol"] or "").strip().upper() != symbol:
+                    raise RuntimeError(
+                        "Existing trade symbol does not match its swing plan."
+                    )
+                conn.rollback()
+                return {
+                    "trade_id": row["id"],
+                    "created": False,
+                    "status": row["status"],
+                }
+
+            placeholders = ",".join("?" for _ in self.ACTIVE_STATUSES)
+            active = conn.execute(
+                f"""
+                SELECT id
+                FROM {self.TABLE}
+                WHERE UPPER(symbol) = ?
+                  AND status IN ({placeholders})
+                LIMIT 1
+                """,
+                (symbol, *self.ACTIVE_STATUSES),
+            ).fetchone()
+            if active:
+                conn.rollback()
+                return None
+
+            cursor = conn.execute(
+                f"""
+                INSERT INTO {self.TABLE} ({", ".join(columns)})
+                VALUES ({", ".join("?" for _ in columns)})
+                """,
+                [values[column] for column in columns],
+            )
+            conn.commit()
+            return {
+                "trade_id": cursor.lastrowid,
+                "created": True,
+                "status": "READY",
+            }
+
     def fetch_by_id(self, trade_id):
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -152,6 +526,23 @@ class TradeRepository:
                 (trade_id,),
             ).fetchone()
             return self._dict(row)
+
+    def fetch_applied_order_fill(self, order_id):
+        order_id = str(order_id).strip()
+
+        if not order_id:
+            return None
+
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM {self.FILL_TABLE}
+                WHERE order_id = ?
+                """,
+                (order_id,),
+            ).fetchone()
+
+        return self._dict(row)
 
     def fetch_ready_by_symbol(self, symbol):
         with closing(self._connect()) as conn:
@@ -257,29 +648,51 @@ class TradeRepository:
             conn.commit()
         return cursor.rowcount == 1
 
+    def restore_ready_if_entry_in_progress(self, trade_id):
+        """Restore READY only after the caller verifies no order was saved."""
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE {self.TABLE}
+                SET status = 'READY',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                  AND status = 'ENTRY_IN_PROGRESS'
+                """,
+                (trade_id,),
+            )
+            conn.commit()
+        return cursor.rowcount == 1
+
     def mark_confirmed(self, trade_id):
         trade = self.fetch_by_id(trade_id)
         return bool(trade and trade.get("status") == "READY")
 
     def invalidate_trade(self, trade_id, reason):
-        self.logger.warning(
-            "Trade %s invalidated: %s",
-            trade_id,
-            reason,
-        )
-
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 f"""
                 UPDATE {self.TABLE}
                 SET status = 'INVALID',
+                    invalid_reason = ?,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ? AND status = 'READY'
                 """,
-                (trade_id,),
+                (
+                    str(reason or "").strip()
+                    or "Invalidated READY trade.",
+                    trade_id,
+                ),
             )
             conn.commit()
-            return cursor.rowcount == 1
+            updated = cursor.rowcount == 1
+        if updated:
+            self.logger.warning(
+                "Trade %s invalidated: %s",
+                trade_id,
+                reason,
+            )
+        return updated
 
     def update_sl(self, trade_id, stop_loss, trailing_sl=None):
         # Never modify the original SL.
@@ -512,6 +925,7 @@ class TradeRepository:
         leg_type,
         order_complete=False,
         exit_reason=None,
+        action_type=None,
     ):
         """
         Apply cumulative broker exit fills exactly once.
@@ -645,10 +1059,12 @@ class TradeRepository:
 
             new_remaining = remaining_qty - incremental_qty
 
-            new_booked_qty = (
-                int(trade.get("partial_booked_qty") or 0)
-                + incremental_qty
-            )
+            new_booked_qty = int(trade.get("partial_booked_qty") or 0)
+            normalized_action = str(action_type or "").upper()
+            if normalized_action == "PROFIT_BOOKING" or (
+                not normalized_action and leg_type == "PARTIAL_EXIT"
+            ):
+                new_booked_qty += incremental_qty
 
             new_realized_pnl = (
                 float(trade.get("realized_pnl") or 0) + pnl
@@ -710,6 +1126,21 @@ class TradeRepository:
             if cursor.rowcount != 1:
                 raise RuntimeError(
                     f"Could not apply exit fill for trade {trade_id}."
+                )
+
+            if str(action_type or "").upper() == "ADVERSE_REDUCTION":
+                conn.execute(
+                    """UPDATE tradefriend_adverse_reductions
+                       SET filled_qty = CASE
+                               WHEN ? > filled_qty THEN ? ELSE filled_qty END,
+                           status = CASE WHEN ? = 1 THEN 'FILLED' ELSE 'PENDING' END,
+                           order_id = COALESCE(order_id, ?),
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE trade_id = ?""",
+                    (
+                        cumulative_qty, cumulative_qty, int(order_complete),
+                        int(order_id) if order_id.isdigit() else None, trade_id,
+                    ),
                 )
 
             conn.execute(
@@ -865,14 +1296,27 @@ class TradeRepository:
 
         return float(row["total"] or 0)
 
+
     def apply_entry_fill(
         self,
         trade_id,
         filled_qty,
         avg_price,
         complete=False,
-        failed=False
+        failed=False,
+        order_id=None,
+        execution_time=None,
     ):
+        # Preserve backward compatibility for callers that do not
+        # supply an order ID.
+        use_order_ledger = order_id is not None
+
+        if use_order_ledger:
+            order_id = str(order_id).strip()
+            if not order_id:
+                raise ValueError("Order ID cannot be blank.")
+
+        trade_id = int(trade_id)
         filled_qty = int(filled_qty)
         avg_price = float(avg_price)
 
@@ -882,30 +1326,55 @@ class TradeRepository:
         if avg_price < 0:
             raise ValueError("Average price cannot be negative.")
 
+        if filled_qty > 0 and avg_price <= 0:
+            raise ValueError(
+                "Average price must be positive for a fill."
+            )
+
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
             row = conn.execute(
                 f"SELECT * FROM {self.TABLE} WHERE id = ?",
-                (trade_id,)
+                (trade_id,),
             ).fetchone()
 
             if row is None:
                 return False
 
             trade = dict(row)
-            status_before = trade["status"]
+
+            # Only order-aware reconciliation accesses the ledger.
+            ledger = None
+            if use_order_ledger:
+                ledger = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM {self.FILL_TABLE}
+                    WHERE order_id = ?
+                    """,
+                    (order_id,),
+                ).fetchone()
+
+                if ledger and int(ledger["trade_id"]) != trade_id:
+                    raise ValueError(
+                        "Order ID is already linked to another trade."
+                    )
+
+            status_before = str(
+                trade.get("status") or ""
+            ).upper()
 
             if status_before not in (
-                "ENTRY_IN_PROGRESS", "PARTIAL", "OPEN"
+                "ENTRY_IN_PROGRESS",
+                "PARTIAL",
+                "OPEN",
+                "INVALID",
             ):
                 return False
 
             planned_qty = int(
-                trade["initial_qty"] or trade["qty"]
-            )
-
-            previous_filled = (
-                0 if status_before == "ENTRY_IN_PROGRESS"
-                else int(trade["qty"] or 0)
+                trade["initial_qty"] or trade["qty"] or 0
             )
 
             if filled_qty > planned_qty:
@@ -913,16 +1382,104 @@ class TradeRepository:
                     "Filled quantity exceeds planned quantity."
                 )
 
+            if ledger:
+                previous_filled = int(
+                    ledger["cumulative_qty"] or 0
+                )
+                previous_value = round(
+                    float(ledger["cumulative_value"] or 0),
+                    2,
+                )
+            else:
+                # Legacy cumulative-fill checkpoint.
+                previous_filled = (
+                    0 if status_before == "ENTRY_IN_PROGRESS"
+                    else int(trade["qty"] or 0)
+                )
+
+                previous_value = (
+                    round(
+                        float(
+                            trade.get("position_value")
+                            or (
+                                previous_filled
+                                * float(trade.get("entry") or 0)
+                            )
+                        ),
+                        2,
+                    )
+                    if previous_filled > 0
+                    else 0.0
+                )
+
             if filled_qty < previous_filled:
                 raise ValueError(
                     "Cumulative filled quantity cannot decrease."
                 )
 
+            cumulative_value = (
+                round(filled_qty * avg_price, 2)
+                if filled_qty
+                else 0.0
+            )
+
+            # Repeated cumulative quantity: do not apply twice.
+            if filled_qty == previous_filled:
+                if filled_qty > 0 and ledger:
+                    if abs(
+                        cumulative_value - previous_value
+                    ) > 0.02:
+                        raise ValueError(
+                            "Broker revised average entry price "
+                            "without changing cumulative quantity. "
+                            "Manual review required."
+                        )
+
+                # A legacy call must never read or write the ledger.
+                if use_order_ledger and not ledger:
+                    conn.execute(
+                        f"""
+                        INSERT INTO {self.FILL_TABLE} (
+                            order_id,
+                            trade_id,
+                            cumulative_qty,
+                            cumulative_value
+                        )
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            order_id,
+                            trade_id,
+                            previous_filled,
+                            previous_value,
+                        ),
+                    )
+
+                if failed and filled_qty == 0:
+                    if status_before == "ENTRY_IN_PROGRESS":
+                        conn.execute(
+                            f"""
+                            UPDATE {self.TABLE}
+                            SET status = 'INVALID',
+                                qty = 0,
+                                remaining_qty = 0,
+                                position_value = 0,
+                                risk_amount = 0,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = ?
+                            """,
+                            (trade_id,),
+                        )
+
+                conn.commit()
+                return True
+
             if failed and filled_qty == 0:
                 if previous_filled > 0:
+                    conn.commit()
                     return True
 
-                cursor = conn.execute(
+                conn.execute(
                     f"""
                     UPDATE {self.TABLE}
                     SET status = 'INVALID',
@@ -933,18 +1490,39 @@ class TradeRepository:
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     """,
-                    (trade_id,)
+                    (trade_id,),
                 )
 
-                conn.commit()
-                return cursor.rowcount == 1
+                if use_order_ledger:
+                    conn.execute(
+                        f"""
+                        INSERT INTO {self.FILL_TABLE} (
+                            order_id,
+                            trade_id,
+                            cumulative_qty,
+                            cumulative_value
+                        )
+                        VALUES (?, ?, 0, 0)
+                        """,
+                        (order_id, trade_id),
+                    )
 
-            if filled_qty == 0:
+                conn.commit()
                 return True
 
-            if avg_price <= 0:
+            incremental_qty = filled_qty - previous_filled
+            incremental_value = round(
+                cumulative_value - previous_value, 2
+            )
+
+            if incremental_qty <= 0 or incremental_value <= 0:
                 raise ValueError(
-                    "Average price must be positive for a fill."
+                    "Invalid incremental entry fill."
+                )
+
+            if status_before == "INVALID":
+                raise ValueError(
+                    "Cannot apply additional fills to an INVALID trade."
                 )
 
             if status_before == "OPEN":
@@ -954,13 +1532,13 @@ class TradeRepository:
             else:
                 new_status = "PARTIAL"
 
-            position_value = round(
-                filled_qty * avg_price, 2
-            )
-
+            position_value = cumulative_value
             risk_amount = round(
-                abs(avg_price - float(trade["sl"]))
-                * filled_qty, 2
+                abs(avg_price - float(trade["sl"])) * filled_qty,
+                2,
+            )
+            confirmed_at, entry_day = self._confirmed_entry_time(
+                execution_time
             )
 
             cursor = conn.execute(
@@ -972,6 +1550,8 @@ class TradeRepository:
                     position_value = ?,
                     risk_amount = ?,
                     status = ?,
+                    first_entry_time = COALESCE(first_entry_time, ?),
+                    entry_day = COALESCE(entry_day, ?),
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
                 """,
@@ -982,12 +1562,44 @@ class TradeRepository:
                     position_value,
                     risk_amount,
                     new_status,
-                    trade_id
-                )
+                    confirmed_at,
+                    entry_day,
+                    trade_id,
+                ),
             )
 
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    f"Could not update entry trade {trade_id}."
+                )
+
+            # Persist the cumulative order checkpoint only when
+            # a genuine order ID was supplied.
+            if use_order_ledger:
+                conn.execute(
+                    f"""
+                    INSERT INTO {self.FILL_TABLE} (
+                        order_id,
+                        trade_id,
+                        cumulative_qty,
+                        cumulative_value
+                    )
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(order_id) DO UPDATE SET
+                        cumulative_qty = excluded.cumulative_qty,
+                        cumulative_value = excluded.cumulative_value,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        order_id,
+                        trade_id,
+                        filled_qty,
+                        cumulative_value,
+                    ),
+                )
+
             conn.commit()
-            return cursor.rowcount == 1
+            return True
 
     def close(self):
         pass
