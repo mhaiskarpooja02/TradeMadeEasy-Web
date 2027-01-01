@@ -1,6 +1,5 @@
 
 import pyotp
-from SmartApi import SmartConnect
 
 from config.broker_config import load_angel_one_credentials
 from utils.logger import get_logger
@@ -21,6 +20,11 @@ class AngelOneClient:
             return self.profile
 
         self.credentials.validate_for_login()
+        # SmartApi imports SmartConnect and may perform environment/network
+        # discovery during import. Keep that broker dependency lazy so PAPER
+        # modules and scheduler imports remain completely offline.
+        from SmartApi import SmartConnect
+
         self.client = SmartConnect(api_key=self.credentials.api_key)
 
         try:

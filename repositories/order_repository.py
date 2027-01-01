@@ -19,6 +19,7 @@ class OrderRepository:
         "avg_price", "status", "rejection_reason", "recon_retry_count",
         "recon_error", "last_reconciled_at", "created_on", "updated_on",
         "paper_fill_qty", "paper_fill_price", "paper_fill_at",
+        "action_type",
     )
 
     AUDIT_COLUMNS = (
@@ -32,6 +33,7 @@ class OrderRepository:
             "paper_fill_qty": "INTEGER",
             "paper_fill_price": "REAL",
             "paper_fill_at": "TEXT",
+            "action_type": "TEXT",
         }
 
         with closing(self._connect(self.db_path)) as conn:

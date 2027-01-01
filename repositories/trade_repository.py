@@ -1,6 +1,8 @@
 
 import sqlite3
 from contextlib import closing
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from config.paths import TRADES_DB
 from utils.logger import get_logger
@@ -86,7 +88,72 @@ class TradeRepository:
                 """
             )
 
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tradefriend_adverse_reductions (
+                    trade_id INTEGER PRIMARY KEY,
+                    swing_plan_id INTEGER NOT NULL,
+                    original_entry REAL NOT NULL,
+                    original_sl REAL NOT NULL,
+                    trigger_price REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'READY',
+                    requested_qty INTEGER NOT NULL DEFAULT 0,
+                    filled_qty INTEGER NOT NULL DEFAULT 0,
+                    order_id INTEGER,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tradefriend_profit_milestones (
+                    trade_id INTEGER NOT NULL,
+                    milestone INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'READY',
+                    order_id INTEGER,
+                    requested_qty INTEGER NOT NULL DEFAULT 0,
+                    filled_qty INTEGER NOT NULL DEFAULT 0,
+                    reached_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (trade_id, milestone)
+                )
+                """
+            )
+            existing = {
+                row[1] for row in conn.execute(
+                    "PRAGMA table_info(tradefriend_profit_milestones)"
+                ).fetchall()
+            }
+            for column, definition in (
+                ("status", "TEXT NOT NULL DEFAULT 'READY'"),
+                ("order_id", "INTEGER"),
+                ("requested_qty", "INTEGER NOT NULL DEFAULT 0"),
+                ("filled_qty", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in existing:
+                    conn.execute(
+                        f"ALTER TABLE tradefriend_profit_milestones ADD COLUMN {column} {definition}"
+                    )
+
             conn.commit()
+
+    @staticmethod
+    def _confirmed_entry_time(value):
+        timestamp = value or datetime.now(
+            ZoneInfo("Asia/Kolkata")
+        ).isoformat(timespec="seconds")
+        text = str(timestamp).strip()
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+            local_date = parsed.astimezone(
+                ZoneInfo("Asia/Kolkata")
+            ).date()
+            day = str(local_date)
+        except ValueError:
+            day = text[:10]
+        return text, day
     # Kept for compatibility with existing code/tests.
     def _ensure_atr_column(self):
         self._ensure_columns()
@@ -130,7 +197,9 @@ class TradeRepository:
             "status": trade.get("status", "READY"),
             "hold_mode": trade.get("hold_mode", 0),
             "entry_day": trade.get("entry_day"),
-            "created_on": trade.get("created_on"),
+            "created_on": trade.get("created_on") or datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).isoformat(timespec="seconds"),
             "updated_at": trade.get("updated_at"),
             "atr": trade.get("atr"),
         }
@@ -157,6 +226,184 @@ class TradeRepository:
                 (swing_plan_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def claim_adverse_reduction(self, trade, ltp):
+        """Atomically claim one adverse reduction intent for a BUY trade."""
+        from config import trading_config
+
+        if not getattr(trading_config, "ENABLE_ADVANCED_POSITION_MANAGEMENT", False):
+            return None
+        if not trading_config.PAPER_TRADE or trading_config.LIVE_TRADING_ENABLED:
+            return None
+        if str(trade.get("side") or "").upper() != "BUY":
+            return None
+        if str(trade.get("status") or "").upper() not in {"OPEN", "PARTIAL"}:
+            return None
+
+        entry = float(trade.get("entry") or 0)
+        original_sl = float(trade.get("sl") or 0)
+        remaining = int(trade.get("remaining_qty") or 0)
+        if entry <= 0 or original_sl <= 0 or entry <= original_sl or remaining <= 0:
+            return None
+        trigger = entry - (0.5 * (entry - original_sl))
+        if float(ltp) > trigger:
+            return None
+        quantity = remaining // 2
+        if quantity <= 0:
+            return None
+
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, order_id FROM tradefriend_adverse_reductions WHERE trade_id = ?",
+                (int(trade["id"]),),
+            ).fetchone()
+            if row and str(row["status"]).upper() == "FILLED":
+                conn.commit()
+                return None
+            if row and str(row["status"]).upper() == "PENDING":
+                conn.commit()
+                return None
+            conn.execute(
+                """
+                INSERT INTO tradefriend_adverse_reductions
+                    (trade_id, swing_plan_id, original_entry, original_sl,
+                     trigger_price, status, requested_qty)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
+                ON CONFLICT(trade_id) DO UPDATE SET
+                    swing_plan_id = excluded.swing_plan_id,
+                    original_entry = excluded.original_entry,
+                    original_sl = excluded.original_sl,
+                    trigger_price = excluded.trigger_price,
+                    status = 'PENDING',
+                    requested_qty = excluded.requested_qty,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    int(trade["id"]), int(trade.get("swing_plan_id") or 0),
+                    entry, original_sl, trigger, quantity,
+                ),
+            )
+            conn.commit()
+        return {
+            "action": "ADVERSE_REDUCTION",
+            "quantity": quantity,
+            "price": float(ltp),
+            "trigger_price": trigger,
+            "reason": "ADVERSE_REDUCTION",
+        }
+
+    def attach_adverse_reduction_order(self, trade_id, order_id):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_adverse_reductions
+                   SET order_id = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE trade_id = ? AND status = 'PENDING'""",
+                (int(order_id), int(trade_id)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def release_adverse_reduction(self, trade_id):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_adverse_reductions
+                   SET status = 'REJECTED', updated_at = CURRENT_TIMESTAMP
+                   WHERE trade_id = ? AND status = 'PENDING' AND filled_qty = 0""",
+                (int(trade_id),),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def apply_adverse_reduction_fill(self, trade_id, order_id, cumulative_qty, complete=False, rejected=False):
+        status = "REJECTED" if rejected and int(cumulative_qty) == 0 else (
+            "FILLED" if complete else "PENDING"
+        )
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_adverse_reductions
+                   SET filled_qty = CASE WHEN ? > filled_qty THEN ? ELSE filled_qty END,
+                       status = ?, order_id = COALESCE(order_id, ?),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE trade_id = ?""",
+                (int(cumulative_qty), int(cumulative_qty), status,
+                 int(order_id), int(trade_id)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def fetch_adverse_reduction(self, trade_id):
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM tradefriend_adverse_reductions WHERE trade_id = ?",
+                (int(trade_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def claim_profit_milestone(self, trade_id, milestone):
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT status FROM tradefriend_profit_milestones
+                   WHERE trade_id = ? AND milestone = ?""",
+                (int(trade_id), int(milestone)),
+            ).fetchone()
+            if row and str(row[0]).upper() in ("PENDING", "PARTIALLY_FILLED", "FILLED"):
+                conn.commit()
+                return False
+            if row:
+                cursor = conn.execute(
+                    """UPDATE tradefriend_profit_milestones
+                       SET status = 'PENDING', reached_at = CURRENT_TIMESTAMP
+                       WHERE trade_id = ? AND milestone = ?""",
+                    (int(trade_id), int(milestone)),
+                )
+            else:
+                cursor = conn.execute(
+                    """INSERT INTO tradefriend_profit_milestones
+                       (trade_id, milestone, status) VALUES (?, ?, 'PENDING')""",
+                    (int(trade_id), int(milestone)),
+                )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def attach_profit_milestone_order(self, trade_id, milestone, order_id, requested_qty):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_profit_milestones
+                   SET order_id = ?, requested_qty = ?, status = 'PENDING'
+                   WHERE trade_id = ? AND milestone = ? AND status = 'PENDING'""",
+                (int(order_id), int(requested_qty), int(trade_id), int(milestone)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def release_profit_milestone(self, trade_id, milestone):
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_profit_milestones
+                   SET status = 'REJECTED', order_id = NULL
+                   WHERE trade_id = ? AND milestone = ?
+                     AND status = 'PENDING' AND filled_qty = 0""",
+                (int(trade_id), int(milestone)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def apply_profit_milestone_fill(self, trade_id, milestone, order_id,
+                                    cumulative_qty, complete=False):
+        status = 'FILLED' if complete else 'PARTIALLY_FILLED'
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                """UPDATE tradefriend_profit_milestones
+                   SET filled_qty = CASE WHEN ? > filled_qty THEN ? ELSE filled_qty END,
+                       status = ?, order_id = COALESCE(order_id, ?)
+                   WHERE trade_id = ? AND milestone = ?""",
+                (int(cumulative_qty), int(cumulative_qty), status, int(order_id),
+                 int(trade_id), int(milestone)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
 
     def fetch_by_symbol(self, symbol):
         normalized_symbol = str(symbol or "").strip().upper()
@@ -208,7 +455,9 @@ class TradeRepository:
             "status": "READY",
             "hold_mode": trade.get("hold_mode", 0),
             "entry_day": trade.get("entry_day"),
-            "created_on": trade.get("created_on"),
+            "created_on": trade.get("created_on") or datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).isoformat(timespec="seconds"),
             "updated_at": trade.get("updated_at"),
             "atr": trade.get("atr"),
         }
@@ -676,6 +925,7 @@ class TradeRepository:
         leg_type,
         order_complete=False,
         exit_reason=None,
+        action_type=None,
     ):
         """
         Apply cumulative broker exit fills exactly once.
@@ -809,10 +1059,12 @@ class TradeRepository:
 
             new_remaining = remaining_qty - incremental_qty
 
-            new_booked_qty = (
-                int(trade.get("partial_booked_qty") or 0)
-                + incremental_qty
-            )
+            new_booked_qty = int(trade.get("partial_booked_qty") or 0)
+            normalized_action = str(action_type or "").upper()
+            if normalized_action == "PROFIT_BOOKING" or (
+                not normalized_action and leg_type == "PARTIAL_EXIT"
+            ):
+                new_booked_qty += incremental_qty
 
             new_realized_pnl = (
                 float(trade.get("realized_pnl") or 0) + pnl
@@ -874,6 +1126,21 @@ class TradeRepository:
             if cursor.rowcount != 1:
                 raise RuntimeError(
                     f"Could not apply exit fill for trade {trade_id}."
+                )
+
+            if str(action_type or "").upper() == "ADVERSE_REDUCTION":
+                conn.execute(
+                    """UPDATE tradefriend_adverse_reductions
+                       SET filled_qty = CASE
+                               WHEN ? > filled_qty THEN ? ELSE filled_qty END,
+                           status = CASE WHEN ? = 1 THEN 'FILLED' ELSE 'PENDING' END,
+                           order_id = COALESCE(order_id, ?),
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE trade_id = ?""",
+                    (
+                        cumulative_qty, cumulative_qty, int(order_complete),
+                        int(order_id) if order_id.isdigit() else None, trade_id,
+                    ),
                 )
 
             conn.execute(
@@ -1038,6 +1305,7 @@ class TradeRepository:
         complete=False,
         failed=False,
         order_id=None,
+        execution_time=None,
     ):
         # Preserve backward compatibility for callers that do not
         # supply an order ID.
@@ -1269,6 +1537,9 @@ class TradeRepository:
                 abs(avg_price - float(trade["sl"])) * filled_qty,
                 2,
             )
+            confirmed_at, entry_day = self._confirmed_entry_time(
+                execution_time
+            )
 
             cursor = conn.execute(
                 f"""
@@ -1279,6 +1550,8 @@ class TradeRepository:
                     position_value = ?,
                     risk_amount = ?,
                     status = ?,
+                    first_entry_time = COALESCE(first_entry_time, ?),
+                    entry_day = COALESCE(entry_day, ?),
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
                 """,
@@ -1289,6 +1562,8 @@ class TradeRepository:
                     position_value,
                     risk_amount,
                     new_status,
+                    confirmed_at,
+                    entry_day,
                     trade_id,
                 ),
             )

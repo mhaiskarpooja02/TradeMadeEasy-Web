@@ -205,6 +205,12 @@ class OrderReconciler:
                 avg_price=avg_price,
                 complete=(status == "FILLED"),
                 failed=terminal_failure,
+                execution_time=(
+                    response.get("execution_time")
+                    or response.get("executed_at")
+                    or response.get("fill_time")
+                    or order.get("paper_fill_at")
+                ),
             )
 
             if not updated:
@@ -236,12 +242,31 @@ class OrderReconciler:
                 leg_type=leg_type,
                 order_complete=(status == "FILLED"),
                 exit_reason=exit_reason,
+                action_type=order.get("action_type"),
             )
 
             if not updated:
                 raise RuntimeError(
                     f"Could not apply exit fill to trade {trade_id}."
                 )
+
+        elif leg_type in ("EXIT", "PARTIAL_EXIT") and terminal_failure:
+            if str(order.get("action_type") or "").upper() == "ADVERSE_REDUCTION":
+                apply_adverse = getattr(
+                    self.trade_repo, "apply_adverse_reduction_fill", None
+                )
+                if callable(apply_adverse):
+                    apply_adverse(trade_id, order_id, 0, rejected=True)
+            elif str(order.get("action_type") or "").upper() == "PROFIT_BOOKING":
+                release_profit = getattr(self.trade_repo, "release_profit_milestone", None)
+                if callable(release_profit):
+                    release_profit(trade_id, 50)
+
+        if leg_type in ("EXIT", "PARTIAL_EXIT") and filled_qty > 0:
+            if str(order.get("action_type") or "").upper() == "PROFIT_BOOKING":
+                apply_profit = getattr(self.trade_repo, "apply_profit_milestone_fill", None)
+                if callable(apply_profit):
+                    apply_profit(trade_id, 50, order_id, filled_qty, status == "FILLED")
 
         # 2. Apply capital accounting using the cumulative-fill ledger.
         if self.settings_repo is not None and filled_qty > 0:

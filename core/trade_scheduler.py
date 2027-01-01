@@ -1,3 +1,4 @@
+
 import logging
 import math
 import threading
@@ -27,7 +28,11 @@ from repositories.trade_repository import TradeRepository
 from repositories.settings_repository import SettingsRepository
 from repositories.trade_history_repository import TradeHistoryRepository
 
-from utils.trading_time import current_market_time, is_trading_day
+from utils.trading_time import (
+    current_market_time,
+    is_market_open,
+    is_trading_day,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -47,7 +52,7 @@ class TradeScheduler:
     EOD_REPORT_START = clock_time(15, 35)
     EOD_REPORT_END = clock_time(18, 55)
 
-    MONITOR_INTERVAL_SECONDS = 30
+    MONITOR_INTERVAL_SECONDS = 60
     RETRY_DELAY_SECONDS = 60
     CONFIRMATION_RETRY_WINDOW_MINUTES = 5
 
@@ -83,6 +88,10 @@ class TradeScheduler:
         self._next_retry = {}
         self._last_results = {}
         self._last_errors = {}
+
+    # ------------------------------------------------------------------
+    # Scheduler lifecycle
+    # ------------------------------------------------------------------
 
     def start(self):
         with self._lock:
@@ -168,7 +177,7 @@ class TradeScheduler:
                 )
                 return
 
-            # Daily scanner: PARTIAL and FAILED must remain retryable.
+            # Daily scanner: PARTIAL and FAILED remain retryable.
             if name == "daily_scan":
                 scan_status = (
                     str(
@@ -222,6 +231,10 @@ class TradeScheduler:
             with self._lock:
                 self._running_jobs.discard(name)
 
+    # ------------------------------------------------------------------
+    # PAPER exit-order recovery
+    # ------------------------------------------------------------------
+
     @staticmethod
     def _paper_exit_fill_status(order):
         try:
@@ -256,11 +269,19 @@ class TradeScheduler:
         trade_repo,
         reconciler,
     ):
+        """
+        Recover persisted PAPER exit orders.
+
+        This method deliberately has no market-hours restriction.
+        Pending order recovery must remain available outside market hours.
+        """
         limit = 100
+
         while True:
             pending_orders = order_repo.fetch_pending_paper_reconciliation(
                 limit=limit
             )
+
             if len(pending_orders) < limit:
                 break
 
@@ -273,7 +294,8 @@ class TradeScheduler:
             limit *= 2
 
         exit_orders = [
-            order for order in pending_orders
+            order
+            for order in pending_orders
             if str(order.get("leg_type") or "").strip().upper()
             in cls.PAPER_EXIT_LEG_TYPES
         ]
@@ -283,12 +305,17 @@ class TradeScheduler:
 
         for order in exit_orders:
             trade_id = order.get("trade_id")
+
             try:
                 normalized_trade_id = int(trade_id)
             except (TypeError, ValueError, OverflowError):
                 continue
 
-            grouped_trade_ids.setdefault(normalized_trade_id, []).append(order)
+            grouped_trade_ids.setdefault(
+                normalized_trade_id,
+                [],
+            ).append(order)
+
             trades_with_existing_orders.add(normalized_trade_id)
 
         result = {
@@ -308,14 +335,18 @@ class TradeScheduler:
 
         for order in exit_orders:
             order_id = order.get("id")
+
             try:
                 trade_id = int(order.get("trade_id"))
             except (TypeError, ValueError, OverflowError):
                 result["block_new_exit_orders"] = True
+
                 result["manual_review"].append({
                     "order_id": order_id,
                     "trade_id": order.get("trade_id"),
-                    "reason": "Order has a missing or invalid trade reference.",
+                    "reason": (
+                        "Order has a missing or invalid trade reference."
+                    ),
                 })
                 continue
 
@@ -323,7 +354,9 @@ class TradeScheduler:
                 result["manual_review"].append({
                     "order_id": None,
                     "trade_id": trade_id,
-                    "reason": "Pending PAPER exit order has no order ID.",
+                    "reason": (
+                        "Pending PAPER exit order has no order ID."
+                    ),
                 })
                 continue
 
@@ -332,34 +365,44 @@ class TradeScheduler:
                     "order_id": order_id,
                     "trade_id": trade_id,
                     "reason": (
-                        "Multiple pending PAPER exit orders reference this trade."
+                        "Multiple pending PAPER exit orders reference "
+                        "this trade."
                     ),
                 })
                 continue
 
             trade = trade_repo.fetch_by_id(trade_id)
+
             try:
-                matched_trade_id = int(trade.get("id")) if trade else None
+                matched_trade_id = (
+                    int(trade.get("id")) if trade else None
+                )
             except (TypeError, ValueError, OverflowError):
                 matched_trade_id = None
 
             if not trade or matched_trade_id != trade_id:
                 result["block_new_exit_orders"] = True
+
                 result["manual_review"].append({
                     "order_id": order_id,
                     "trade_id": trade_id,
-                    "reason": "Referenced trade does not exist or does not match.",
+                    "reason": (
+                        "Referenced trade does not exist or does not match."
+                    ),
                 })
                 continue
 
-            trade_status = str(trade.get("status") or "").strip().upper()
+            trade_status = str(
+                trade.get("status") or ""
+            ).strip().upper()
+
             if trade_status not in {"OPEN", "PARTIAL", "EXITED"}:
                 result["manual_review"].append({
                     "order_id": order_id,
                     "trade_id": trade_id,
                     "reason": (
-                        f"Trade status {trade_status or 'UNKNOWN'} is not valid "
-                        "for pending exit recovery."
+                        f"Trade status {trade_status or 'UNKNOWN'} is not "
+                        "valid for pending exit recovery."
                     ),
                 })
                 continue
@@ -375,26 +418,32 @@ class TradeScheduler:
                 continue
 
             if trade_status == "EXITED":
-                fill_ledger = trade_repo.fetch_applied_order_fill(order_id)
+                fill_ledger = trade_repo.fetch_applied_order_fill(
+                    order_id
+                )
+
                 if not fill_ledger:
                     result["manual_review"].append({
                         "order_id": order_id,
                         "trade_id": trade_id,
                         "reason": (
-                            "Trade is EXITED but this order has no applied-fill "
-                            "ledger entry."
+                            "Trade is EXITED but this order has no "
+                            "applied-fill ledger entry."
                         ),
                     })
                     continue
 
                 persisted_value = round(
-                    fill_status["filled_qty"] * fill_status["avg_price"],
+                    fill_status["filled_qty"]
+                    * fill_status["avg_price"],
                     2,
                 )
+
                 ledger_value = round(
                     float(fill_ledger.get("cumulative_value") or 0),
                     2,
                 )
+
                 if (
                     int(fill_ledger.get("cumulative_qty") or 0)
                     != fill_status["filled_qty"]
@@ -404,8 +453,8 @@ class TradeScheduler:
                         "order_id": order_id,
                         "trade_id": trade_id,
                         "reason": (
-                            "Persisted PAPER fill does not match the applied "
-                            "trade-fill ledger."
+                            "Persisted PAPER fill does not match the "
+                            "applied trade-fill ledger."
                         ),
                     })
                     continue
@@ -413,11 +462,13 @@ class TradeScheduler:
             try:
                 reconciler.reconcile_order(order)
                 result["reconciled"] += 1
+
             except Exception as exc:
                 logger.exception(
                     "Pending PAPER exit recovery failed for order %s",
                     order_id,
                 )
+
                 result["failed"].append({
                     "order_id": order_id,
                     "trade_id": trade_id,
@@ -426,57 +477,92 @@ class TradeScheduler:
 
         return result
 
+    # ------------------------------------------------------------------
+    # PAPER trade monitoring and exit execution
+    # ------------------------------------------------------------------
+
     @staticmethod
     @serialized_paper_monitor_cycle
-    def _run_paper_trade_monitoring():
-        """Monitor open PAPER trades and simulate/reconcile exit fills."""
+    def _run_paper_trade_monitoring(dependencies=None):
+        """
+        Monitor open PAPER trades and simulate/reconcile exit fills.
+
+        Pending exit reconciliation is permitted at all times.
+
+        Quote monitoring and new PAPER exit orders are permitted only
+        during 09:15–15:30 IST on trading days.
+        """
         if not trading_config.PAPER_TRADE:
             return {
                 "status": "DISABLED",
                 "reason": "PAPER_MODE_NOT_ENABLED",
             }
 
-        stock_repo = StockRepository()
-        trade_repo = TradeRepository()
-        order_repo = OrderRepository()
-        settings_repo = SettingsRepository()
-        trade_history_repo = TradeHistoryRepository()
+        dependencies = dependencies or {}
+        stock_repo = dependencies.get("stock_repo") or StockRepository()
+        trade_repo = dependencies.get("trade_repo") or TradeRepository()
+        order_repo = dependencies.get("order_repo") or OrderRepository()
+        settings_repo = dependencies.get("settings_repo") or SettingsRepository()
+        trade_history_repo = (
+            dependencies.get("trade_history_repo")
+            or TradeHistoryRepository()
+        )
+        status_provider = (
+            dependencies.get("status_provider")
+            or TradeScheduler._paper_exit_fill_status
+        )
 
         try:
             trade_finalizer = TradeFinalizer(
                 trade_repo=trade_repo,
                 trade_history_repo=trade_history_repo,
             )
+
             reconciler = OrderReconciler(
                 order_repo=order_repo,
                 trade_repo=trade_repo,
-                status_provider=TradeScheduler._paper_exit_fill_status,
+                status_provider=status_provider,
                 settings_repo=settings_repo,
                 trade_finalizer=trade_finalizer,
             )
 
-            # Recover pending exits before relying on the open-trade query.
-            recovery = TradeScheduler._reconcile_pending_paper_exit_orders(
-                order_repo,
-                trade_repo,
-                reconciler,
+            # ----------------------------------------------------------
+            # Step 1: Recover pending PAPER exits first.
+            # This must remain before the market-hours check.
+            # ----------------------------------------------------------
+            recovery = (
+                TradeScheduler._reconcile_pending_paper_exit_orders(
+                    order_repo,
+                    trade_repo,
+                    reconciler,
+                )
             )
+
             existing_orders = recovery["orders"]
+
             existing_order_ids = {
-                order.get("id") for order in existing_orders
+                order.get("id")
+                for order in existing_orders
             }
+
             trades_with_existing_orders = recovery[
                 "trades_with_existing_orders"
             ]
 
-            open_trades = trade_repo.fetch_open_trades()
-            if not open_trades:
+            # ----------------------------------------------------------
+            # Step 2: Block quote monitoring and new exits outside
+            # market hours. Recovery above has already been attempted.
+            # ----------------------------------------------------------
+            now = current_market_time()
+
+            if not is_market_open(now):
+                errors = (
+                    len(recovery["failed"])
+                    + len(recovery["manual_review"])
+                )
+
                 summary = {
-                    "status": (
-                        "PARTIAL"
-                        if recovery["failed"] or recovery["manual_review"]
-                        else "COMPLETED"
-                    ),
+                    "status": "PARTIAL" if errors else "COMPLETED",
                     "monitored": 0,
                     "existing_orders": len(existing_orders),
                     "existing_fills": recovery["reconciled"],
@@ -487,58 +573,151 @@ class TradeScheduler:
                     "new_exit_orders_blocked": recovery[
                         "block_new_exit_orders"
                     ],
-                    "errors": len(recovery["failed"])
-                    + len(recovery["manual_review"]),
-                    "message": "No open trades to monitor.",
+                    "quote_monitoring_deferred": True,
+                    "market_open": False,
+                    "errors": errors,
+                    "message": (
+                        "Market closed. Pending PAPER exit orders were "
+                        "checked for recovery. Quote monitoring and new "
+                        "exit orders are deferred until 09:15–15:30 IST "
+                        "on a trading day."
+                    ),
                 }
-                logger.info("PAPER monitoring completed: %s", summary)
+
+                logger.info(
+                    "PAPER recovery completed outside market hours: %s",
+                    summary,
+                )
+
                 return summary
 
-            market_data_provider = NSEQuoteProvider()
-            trailing_manager = TrailingStopManager(trade_repo)
+            # ----------------------------------------------------------
+            # Step 3: Market is open. Fetch open trades and monitor quotes.
+            # ----------------------------------------------------------
+            open_trades = trade_repo.fetch_open_trades()
+
+            if not open_trades:
+                errors = (
+                    len(recovery["failed"])
+                    + len(recovery["manual_review"])
+                )
+
+                summary = {
+                    "status": "PARTIAL" if errors else "COMPLETED",
+                    "monitored": 0,
+                    "existing_orders": len(existing_orders),
+                    "existing_fills": recovery["reconciled"],
+                    "exit_orders_created": 0,
+                    "new_paper_fills": 0,
+                    "manual_review_orders": recovery["manual_review"],
+                    "reconciliation_failures": recovery["failed"],
+                    "new_exit_orders_blocked": recovery[
+                        "block_new_exit_orders"
+                    ],
+                    "quote_monitoring_deferred": False,
+                    "market_open": True,
+                    "errors": errors,
+                    "message": "No open trades to monitor.",
+                }
+
+                logger.info(
+                    "PAPER monitoring completed: %s",
+                    summary,
+                )
+
+                return summary
+
+            market_data_provider = (
+                dependencies.get("market_data_provider")
+                or NSEQuoteProvider()
+            )
+
+            trailing_manager = TrailingStopManager(
+                trade_repo
+            )
+
             monitor = TradeMonitor(
                 trade_repo=trade_repo,
                 stock_repo=stock_repo,
                 market_data_provider=market_data_provider,
                 trailing_stop_manager=trailing_manager,
             )
+
             exit_executor = ExitExecutor(
                 trade_repo=trade_repo,
                 order_repo=order_repo,
             )
+
             monitored_results = monitor.monitor_open_trades()
 
+            # ----------------------------------------------------------
+            # Step 4: Validate and collect monitored prices.
+            # ----------------------------------------------------------
             prices = {}
+
             for result in monitored_results:
+                if not isinstance(result, dict):
+                    continue
+
                 if result.get("status") == "ERROR":
                     continue
+
                 trade_id = result.get("trade_id")
                 ltp = result.get("ltp")
+
                 if trade_id is None or ltp is None:
                     continue
-                price = float(ltp)
-                if math.isfinite(price) and price > 0:
-                    prices[int(trade_id)] = price
 
+                try:
+                    normalized_trade_id = int(trade_id)
+                    price = float(ltp)
+                except (TypeError, ValueError, OverflowError):
+                    logger.warning(
+                        "Ignoring invalid PAPER monitoring result: %s",
+                        result,
+                    )
+                    continue
+
+                if math.isfinite(price) and price > 0:
+                    prices[normalized_trade_id] = price
+
+            # ----------------------------------------------------------
+            # Step 5: Execute new PAPER exit orders.
+            # ----------------------------------------------------------
             created_orders = 0
+
             if recovery["block_new_exit_orders"]:
                 logger.error(
                     "PAPER exit order creation blocked: a pending PAPER "
                     "EXIT order has no verifiable trade relationship."
                 )
 
-            for result in (
-                [] if recovery["block_new_exit_orders"]
+            results_for_exit = (
+                []
+                if recovery["block_new_exit_orders"]
                 else monitored_results
-            ):
+            )
+
+            for result in results_for_exit:
+                if not isinstance(result, dict):
+                    continue
+
                 if result.get("status") == "ERROR":
                     continue
+
                 if result.get("trade_id") is None:
                     continue
 
-                trade_id = int(result["trade_id"])
+                try:
+                    trade_id = int(result["trade_id"])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+
                 if trade_id not in prices:
                     continue
+
+                # Never create a second exit while an existing exit order
+                # for the same trade is awaiting reconciliation.
                 if trade_id in trades_with_existing_orders:
                     continue
 
@@ -547,40 +726,91 @@ class TradeScheduler:
 
                 try:
                     if partial_booking:
-                        quantity = int(partial_booking["quantity"])
+                        quantity = int(
+                            partial_booking["quantity"]
+                        )
+
                         if quantity <= 0:
                             continue
-                        order_result = exit_executor.execute_partial_exit(
-                            trade_id=trade_id,
-                            qty=quantity,
-                            reason=partial_booking.get(
-                                "reason", "PARTIAL_BOOK"
-                            ),
-                            paper_fill_price=prices[trade_id],
+
+                        order_result = (
+                            exit_executor.execute_partial_exit(
+                                trade_id=trade_id,
+                                qty=quantity,
+                                reason=partial_booking.get(
+                                    "reason",
+                                    "PARTIAL_BOOK",
+                                ),
+                                paper_fill_price=prices[trade_id],
+                                action_type=partial_booking.get("action"),
+                            )
                         )
-                        if order_result.get("success"):
+
+                        if (
+                            isinstance(order_result, dict)
+                            and order_result.get("success")
+                        ):
                             created_orders += 1
-                    elif exit_signal in TradeScheduler.FULL_EXIT_SIGNALS:
-                        order_result = exit_executor.execute_full_exit(
-                            trade_id=trade_id,
-                            reason=exit_signal,
-                            paper_fill_price=prices[trade_id],
+                            attach = getattr(
+                                trade_repo,
+                                "attach_adverse_reduction_order",
+                                None,
+                            )
+                            if partial_booking.get("action") == "ADVERSE_REDUCTION" and callable(attach):
+                                attach(trade_id, order_result["order_id"])
+                            elif partial_booking.get("action") == "PROFIT_BOOKING":
+                                attach_profit = getattr(trade_repo, "attach_profit_milestone_order", None)
+                                if callable(attach_profit):
+                                    attach_profit(trade_id, 50, order_result["order_id"], quantity)
+                        elif partial_booking.get("action") == "PROFIT_BOOKING":
+                            release_profit = getattr(trade_repo, "release_profit_milestone", None)
+                            if callable(release_profit):
+                                release_profit(trade_id, 50)
+
+                    elif (
+                        exit_signal
+                        in TradeScheduler.FULL_EXIT_SIGNALS
+                    ):
+                        order_result = (
+                            exit_executor.execute_full_exit(
+                                trade_id=trade_id,
+                                reason=exit_signal,
+                                paper_fill_price=prices[trade_id],
+                            )
                         )
-                        if order_result.get("success"):
+
+                        if (
+                            isinstance(order_result, dict)
+                            and order_result.get("success")
+                        ):
                             created_orders += 1
+
                 except Exception:
+                    if partial_booking and partial_booking.get("action") == "ADVERSE_REDUCTION":
+                        release = getattr(trade_repo, "release_adverse_reduction", None)
+                        if callable(release):
+                            release(trade_id)
+                    elif partial_booking and partial_booking.get("action") == "PROFIT_BOOKING":
+                        release_profit = getattr(trade_repo, "release_profit_milestone", None)
+                        if callable(release_profit):
+                            release_profit(trade_id, 50)
                     logger.exception(
                         "PAPER exit execution failed for trade %s",
                         trade_id,
                     )
 
+            # ----------------------------------------------------------
+            # Step 6: Reconcile newly created PAPER exit orders.
+            # ----------------------------------------------------------
             pending_after_creation = (
                 order_repo.fetch_pending_paper_reconciliation()
             )
+
             new_orders = [
-                order for order in pending_after_creation
+                order
+                for order in pending_after_creation
                 if (
-                    str(order.get("leg_type") or "").upper()
+                    str(order.get("leg_type") or "").strip().upper()
                     in TradeScheduler.PAPER_EXIT_LEG_TYPES
                     and order.get("id") not in existing_order_ids
                 )
@@ -588,30 +818,46 @@ class TradeScheduler:
 
             new_fills = 0
             new_failures = []
+
             for order in new_orders:
                 try:
                     reconciler.reconcile_order(order)
                     new_fills += 1
+
                 except Exception as exc:
                     logger.exception(
                         "New PAPER fill reconciliation failed for order %s",
                         order.get("id"),
                     )
+
                     new_failures.append({
                         "order_id": order.get("id"),
                         "trade_id": order.get("trade_id"),
                         "reason": str(exc),
                     })
 
-            failures = recovery["failed"] + new_failures
-            errors = (
-                sum(
-                    1 for result in monitored_results
-                    if result.get("status") == "ERROR"
+            # ----------------------------------------------------------
+            # Step 7: Build final monitoring summary.
+            # ----------------------------------------------------------
+            failures = (
+                recovery["failed"] + new_failures
+            )
+
+            monitoring_errors = sum(
+                1
+                for result in monitored_results
+                if (
+                    isinstance(result, dict)
+                    and result.get("status") == "ERROR"
                 )
+            )
+
+            errors = (
+                monitoring_errors
                 + len(failures)
                 + len(recovery["manual_review"])
             )
+
             summary = {
                 "status": "PARTIAL" if errors else "COMPLETED",
                 "monitored": len(monitored_results),
@@ -624,16 +870,25 @@ class TradeScheduler:
                 "new_exit_orders_blocked": recovery[
                     "block_new_exit_orders"
                 ],
+                "quote_monitoring_deferred": False,
+                "market_open": True,
                 "errors": errors,
             }
-            logger.info("PAPER monitoring completed: %s", summary)
+
+            logger.info(
+                "PAPER monitoring completed: %s",
+                summary,
+            )
+
             return summary
 
         finally:
             try:
                 settings_repo.connection.close()
             except Exception:
-                logger.exception("Settings repository cleanup failed")
+                logger.exception(
+                    "Settings repository cleanup failed"
+                )
 
             for repository in (
                 stock_repo,
@@ -642,6 +897,7 @@ class TradeScheduler:
                 trade_history_repo,
             ):
                 close = getattr(repository, "close", None)
+
                 if callable(close):
                     try:
                         close()
@@ -650,6 +906,10 @@ class TradeScheduler:
                             "Repository cleanup failed: %s",
                             type(repository).__name__,
                         )
+
+    # ------------------------------------------------------------------
+    # LIVE broker reconciliation
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _run_order_reconciliation():
@@ -687,7 +947,9 @@ class TradeScheduler:
                     "Angel One connection failed for LIVE reconciliation."
                 )
 
-            status_provider = AngelOrderStatusProvider(angel_client)
+            status_provider = AngelOrderStatusProvider(
+                angel_client
+            )
 
             reconciler = OrderReconciler(
                 order_repo=order_repo,
@@ -697,7 +959,9 @@ class TradeScheduler:
                 trade_finalizer=trade_finalizer,
             )
 
-            pending_orders = order_repo.fetch_pending_reconciliation()
+            pending_orders = (
+                order_repo.fetch_pending_reconciliation()
+            )
 
             reconciled = 0
             errors = 0
@@ -709,6 +973,7 @@ class TradeScheduler:
 
                 except Exception:
                     errors += 1
+
                     logger.exception(
                         "LIVE order reconciliation failed for order %s",
                         order.get("id"),
@@ -725,12 +990,16 @@ class TradeScheduler:
             try:
                 angel_client.logout()
             except Exception:
-                logger.exception("Angel One logout failed")
+                logger.exception(
+                    "Angel One logout failed"
+                )
 
             try:
                 settings_repo.connection.close()
             except Exception:
-                logger.exception("Settings repository cleanup failed")
+                logger.exception(
+                    "Settings repository cleanup failed"
+                )
 
             for repository in (
                 order_repo,
@@ -747,6 +1016,10 @@ class TradeScheduler:
                             "Repository cleanup failed: %s",
                             type(repository).__name__,
                         )
+
+    # ------------------------------------------------------------------
+    # Scheduled job handlers
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _run_daily_scan():
@@ -765,14 +1038,22 @@ class TradeScheduler:
             "trade_repo",
             "settings_repo",
         ):
-            repository = getattr(runner, attribute, None)
+            repository = getattr(
+                runner,
+                attribute,
+                None,
+            )
 
             if repository is None or id(repository) in closed:
                 continue
 
             closed.add(id(repository))
 
-            close = getattr(repository, "close", None)
+            close = getattr(
+                repository,
+                "close",
+                None,
+            )
 
             if callable(close):
                 close()
@@ -784,7 +1065,10 @@ class TradeScheduler:
         try:
             runner = DecisionRunner()
             runner.run()
-            return {"status": "COMPLETED"}
+
+            return {
+                "status": "COMPLETED",
+            }
 
         finally:
             cls._close_runner(runner)
@@ -798,7 +1082,12 @@ class TradeScheduler:
 
         finally:
             repository = confirmation.trade_repo
-            close = getattr(repository, "close", None)
+
+            close = getattr(
+                repository,
+                "close",
+                None,
+            )
 
             if callable(close):
                 close()
@@ -861,6 +1150,10 @@ class TradeScheduler:
         finally:
             trade_history_repo.close()
 
+    # ------------------------------------------------------------------
+    # Scheduler job selection
+    # ------------------------------------------------------------------
+
     def _process(self, now):
         if not is_trading_day(now):
             return
@@ -878,11 +1171,15 @@ class TradeScheduler:
 
         # Decision processing starts after today's scan succeeds.
         with self._lock:
-            scan_completed = self._completed["daily_scan"] == today
+            scan_completed = (
+                self._completed["daily_scan"] == today
+            )
 
         if (
             scan_completed
-            and self.DECISION_START <= current_time <= self.DECISION_END
+            and self.DECISION_START
+            <= current_time
+            <= self.DECISION_END
         ):
             self._launch(
                 "decision",
@@ -892,7 +1189,9 @@ class TradeScheduler:
 
         # Morning confirmation retry window.
         for hour, minute in MORNING_CONFIRM_TIMES:
-            job_name = f"morning_confirmation_{hour:02d}_{minute:02d}"
+            job_name = (
+                f"morning_confirmation_{hour:02d}_{minute:02d}"
+            )
 
             slot_start = now.replace(
                 hour=hour,
@@ -910,17 +1209,23 @@ class TradeScheduler:
                     job_name,
                     today,
                     lambda scheduled_time=slot_start: (
-                        self._run_morning_confirmation(scheduled_time)
+                        self._run_morning_confirmation(
+                            scheduled_time
+                        )
                     ),
                 )
 
         # LIVE broker reconciliation only.
         if (
-            self.MARKET_START <= current_time <= self.MARKET_END
+            self.MARKET_START
+            <= current_time
+            <= self.MARKET_END
             and not trading_config.PAPER_TRADE
             and trading_config.LIVE_TRADING_ENABLED
         ):
-            reconciliation_slot = int(now.timestamp() // 30)
+            reconciliation_slot = int(
+                now.timestamp() // 30
+            )
 
             self._launch(
                 "order_reconciliation",
@@ -940,6 +1245,10 @@ class TradeScheduler:
                 lambda: self._run_eod_reports(now.date()),
             )
 
+    # ------------------------------------------------------------------
+    # PAPER monitoring schedule
+    # ------------------------------------------------------------------
+
     def _process_paper_monitoring(self, now):
         if not trading_config.PAPER_TRADE:
             return
@@ -947,15 +1256,16 @@ class TradeScheduler:
         if not is_trading_day(now):
             return
 
-        current_time = now.time().replace(tzinfo=None)
-
-        if not self.MARKET_START <= current_time <= self.MARKET_END:
+        # Use the shared market-hours rule rather than maintaining
+        # a separate time comparison here.
+        if not is_market_open(now):
             return
 
         today = now.date().isoformat()
 
         monitoring_slot = int(
-            now.timestamp() // self.MONITOR_INTERVAL_SECONDS
+            now.timestamp()
+            // self.MONITOR_INTERVAL_SECONDS
         )
 
         self._launch(
@@ -963,6 +1273,10 @@ class TradeScheduler:
             f"{today}:{monitoring_slot}",
             self._run_paper_trade_monitoring,
         )
+
+    # ------------------------------------------------------------------
+    # Main scheduler loop
+    # ------------------------------------------------------------------
 
     def _loop(self):
         logger.info("Trade scheduler loop started")
@@ -975,7 +1289,9 @@ class TradeScheduler:
                 self._process_paper_monitoring(now)
 
             except Exception:
-                logger.exception("Trade scheduler loop error")
+                logger.exception(
+                    "Trade scheduler loop error"
+                )
 
             self._stop_event.wait(1)
 

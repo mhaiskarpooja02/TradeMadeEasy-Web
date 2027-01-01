@@ -139,7 +139,8 @@ class WebReadRepository:
             """
             SELECT
                 id, symbol, entry, exit_price, qty, initial_qty,
-                exit_reason, status, entry_day, created_on, closed_on
+                exit_reason, status, entry_day, created_on, closed_on,
+                realized_pnl
             FROM tradefriend_trade_history
             ORDER BY id DESC
             LIMIT 500

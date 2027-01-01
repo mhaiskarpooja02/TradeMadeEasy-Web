@@ -4,14 +4,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from config.paths import PROJECT_ROOT
+from config.paths import CONFIG_DIR
 
 
 BROKER_NAME = "ANGEL_ONE"
 BROKER_MODE = "PAPER"
 
-# Existing credentials file, if present.
-CREDENTIALS_FILE = PROJECT_ROOT / "credentials.json"
+# Actual credentials location inside the Web project.
+CREDENTIALS_FILE = CONFIG_DIR / "credentials.json"
 
 
 @dataclass(frozen=True)
@@ -44,11 +44,13 @@ def load_angel_one_credentials(
     credentials_file: Path = CREDENTIALS_FILE,
 ) -> AngelOneCredentials:
     """
-    Load Angel One credentials.
+    Load Angel One credentials from environment variables or
+    the nested angel section of config/credentials.json.
 
-    Environment variables take priority over credentials.json.
+    Environment variables take priority.
     This function does not perform broker login.
     """
+
     file_data = {}
 
     if credentials_file.exists():
@@ -56,31 +58,58 @@ def load_angel_one_credentials(
             file_data = json.load(file)
 
         if not isinstance(file_data, dict):
-            raise ValueError("credentials.json must contain a JSON object.")
+            raise ValueError(
+                "credentials.json must contain a JSON object."
+            )
+
+    angel_data = file_data.get("angel", {})
+
+    if not isinstance(angel_data, dict):
+        raise ValueError(
+            "The angel section in credentials.json must be an object."
+        )
 
     def get_value(env_name, *json_keys):
         value = os.getenv(env_name)
 
-        if value:
+        if value and value.strip():
             return value.strip()
 
         for key in json_keys:
-            value = file_data.get(key)
+            value = angel_data.get(key)
+
             if value is not None and str(value).strip():
                 return str(value).strip()
 
         return ""
 
     return AngelOneCredentials(
-        api_key=get_value("ANGEL_ONE_API_KEY", "api_key"),
-        client_id=get_value(
-            "ANGEL_ONE_CLIENT_ID", "client_id", "client_code"
+        api_key=get_value(
+            "ANGEL_ONE_API_KEY",
+            "API_KEY",
+            "api_key",
         ),
-        pin=get_value("ANGEL_ONE_PIN", "pin", "password"),
+        client_id=get_value(
+            "ANGEL_ONE_CLIENT_ID",
+            "USERNAME",
+            "client_id",
+            "client_code",
+        ),
+        pin=get_value(
+            "ANGEL_ONE_PIN",
+            "PIN",
+            "pin",
+            "password",
+        ),
         totp_secret=get_value(
-            "ANGEL_ONE_TOTP_SECRET", "totp_secret", "totp"
+            "ANGEL_ONE_TOTP_SECRET",
+            "TOTP_QR",
+            "totp_secret",
+            "totp",
         ),
         access_token=get_value(
-            "ANGEL_ONE_ACCESS_TOKEN", "access_token"
+            "ANGEL_ONE_ACCESS_TOKEN",
+            "ACCESS_TOKEN",
+            "access_token",
         ),
     )

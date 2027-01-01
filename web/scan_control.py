@@ -3,6 +3,7 @@ import threading
 import uuid
 from copy import deepcopy
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from core.daily_scanner import DailyScanner
 from core.decision_runner import DecisionRunner
@@ -10,6 +11,7 @@ from repositories.workflow_run_repository import WorkflowRunRepository
 
 
 logger = logging.getLogger(__name__)
+TRADING_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
 class WebScanController:
@@ -20,9 +22,13 @@ class WebScanController:
         scanner_factory=DailyScanner,
         decision_runner_factory=DecisionRunner,
         thread_factory=threading.Thread,
+        clock=None,
     ):
         self._lock = threading.RLock()
         self._thread = None
+        self._active_stage1_run_id = None
+        self._active_decision_run_id = None
+        self._clock = clock or (lambda: datetime.now(TRADING_TIMEZONE))
         self._run_repo = run_repo or WorkflowRunRepository()
         self._scanner_factory = scanner_factory
         self._decision_runner_factory = decision_runner_factory
@@ -30,9 +36,34 @@ class WebScanController:
         self._data = self._initial_state()
         self._restore_latest_run()
 
+    def _now(self):
+        now = self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=TRADING_TIMEZONE)
+        return now.astimezone(TRADING_TIMEZONE).isoformat(
+            timespec="seconds"
+        )
+
+    def _trading_date(self):
+        now = self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=TRADING_TIMEZONE)
+        return now.astimezone(TRADING_TIMEZONE).date().isoformat()
+
     @staticmethod
-    def _now():
-        return datetime.now().astimezone().isoformat(timespec="seconds")
+    def _date_from_timestamp(value):
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except ValueError:
+            logger.warning(
+                "WEB SCAN | Could not parse historical scan start timestamp."
+            )
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=TRADING_TIMEZONE)
+        return parsed.astimezone(TRADING_TIMEZONE).date().isoformat()
 
     @staticmethod
     def _initial_state():
@@ -42,6 +73,7 @@ class WebScanController:
             "scan_status": "IDLE",
             "operation_status": "IDLE",
             "decision_status": "NOT_STARTED",
+            "scan_trading_date": None,
             "processed": 0,
             "total": 0,
             "scan_progress_received": False,
@@ -73,6 +105,25 @@ class WebScanController:
     def _persist_locked(self):
         self._run_repo.save_run(deepcopy(self._data))
 
+    def _status_locked(self):
+        snapshot = deepcopy(self._data)
+        snapshot["stage1_active"] = self._active_stage1_run_id is not None
+        snapshot["decision_active"] = (
+            self._active_decision_run_id is not None
+        )
+        snapshot["operation_active"] = (
+            snapshot["stage1_active"] or snapshot["decision_active"]
+        )
+        today = self._trading_date()
+        snapshot["trading_date"] = today
+        snapshot["daily_scan_available"] = (
+            not self._run_repo.has_scan_for_trading_date(today)
+        )
+        snapshot["show_start_scan"] = (
+            snapshot["daily_scan_available"] or snapshot["stage1_active"]
+        )
+        return snapshot
+
     def _restore_latest_run(self):
         latest = self._run_repo.fetch_latest_run()
         if not latest:
@@ -89,6 +140,17 @@ class WebScanController:
         self._data["scan_status"] = stored_scan_status
         self._data["status"] = stored_scan_status
         self._data["operation_status"] = stored_operation_status
+        scan_trading_date = self._data.get("scan_trading_date")
+        if not scan_trading_date:
+            scan_trading_date = self._date_from_timestamp(
+                self._data.get("started_at")
+            )
+            self._data["scan_trading_date"] = scan_trading_date
+        if scan_trading_date and self._data.get("run_id"):
+            self._run_repo.claim_scan_day(
+                scan_trading_date,
+                self._data["run_id"],
+            )
         self._data.setdefault("scan_progress_received", False)
         self._data.setdefault("scan_loop_completed", False)
         self._data.setdefault("qualified_plan_ids", [])
@@ -159,10 +221,26 @@ class WebScanController:
         self._persist_locked()
 
     def _launch(self, target, run_id, name):
+        def run_target():
+            try:
+                target(run_id)
+            finally:
+                with self._lock:
+                    if (
+                        name == "web-initial-scan"
+                        and self._active_stage1_run_id == run_id
+                    ):
+                        self._active_stage1_run_id = None
+                    elif (
+                        name in {"web-automatic-decision", "web-decision-retry"}
+                        and self._active_decision_run_id == run_id
+                    ):
+                        self._active_decision_run_id = None
+
         try:
             worker = self._thread_factory(
-                target=target,
-                args=(run_id,),
+                target=run_target,
+                args=(),
                 daemon=True,
                 name=name,
             )
@@ -172,6 +250,16 @@ class WebScanController:
         except Exception as exc:
             logger.exception("WEB SCAN | Could not start %s", name)
             with self._lock:
+                if (
+                    name == "web-initial-scan"
+                    and self._active_stage1_run_id == run_id
+                ):
+                    self._active_stage1_run_id = None
+                elif (
+                    name in {"web-automatic-decision", "web-decision-retry"}
+                    and self._active_decision_run_id == run_id
+                ):
+                    self._active_decision_run_id = None
                 field = "scan" if name == "web-initial-scan" else "decision"
                 substate = "scan_status" if field == "scan" else "decision_status"
                 timestamp = (
@@ -199,33 +287,32 @@ class WebScanController:
 
         with self._lock:
             if (
-                self._data["operation_status"] == "RUNNING"
-                or self._data.get("decision_status") == "RUNNING"
+                self._active_stage1_run_id is not None
+                or self._active_decision_run_id is not None
             ):
                 return {
-                    **deepcopy(self._data),
+                    **self._status_locked(),
                     "success": False,
                     "message": "A scan or decision operation is already running.",
                 }
-            if (
-                self._data.get("scan_status") in {"COMPLETED", "PARTIAL"}
-                and self._data.get("decision_status")
-                in {"NOT_STARTED", "FAILED", "PARTIAL"}
-            ):
+
+            trading_date = self._trading_date()
+            run_id = str(uuid.uuid4())
+            if not self._run_repo.claim_scan_day(trading_date, run_id):
                 return {
-                    **deepcopy(self._data),
+                    **self._status_locked(),
                     "success": False,
                     "message": (
-                        "DecisionRunner for the latest scan is pending. "
-                        "Run DecisionRunner before starting another scan."
+                        "Initial Scan has already been started for trading "
+                        f"date {trading_date}."
                     ),
                 }
 
             self._data = self._initial_state()
-            run_id = str(uuid.uuid4())
             now = self._now()
             self._data.update({
                 "run_id": run_id,
+                "scan_trading_date": trading_date,
                 "status": "RUNNING",
                 "scan_status": "RUNNING",
                 "operation_status": "RUNNING",
@@ -234,13 +321,15 @@ class WebScanController:
                 "started_at": now,
                 "scan_started_at": now,
             })
+            self._active_stage1_run_id = run_id
             self._persist_locked()
 
         self._launch(self._run_scan, run_id, "web-initial-scan")
 
         return self.status()
 
-    def _begin_decision_locked(self):
+    def _begin_decision_locked(self, run_id):
+        self._active_decision_run_id = run_id
         scan_error = (self._data.get("errors") or {}).get("scan")
         self._data.update({
             "status": self._data.get("scan_status"),
@@ -259,11 +348,11 @@ class WebScanController:
     def retry_decisions(self):
         with self._lock:
             if (
-                self._data.get("operation_status") == "RUNNING"
-                or self._data.get("decision_status") == "RUNNING"
+                self._active_stage1_run_id is not None
+                or self._active_decision_run_id is not None
             ):
                 return {
-                    **deepcopy(self._data),
+                    **self._status_locked(),
                     "success": False,
                     "message": "A scan or decision operation is already running.",
                 }
@@ -290,7 +379,7 @@ class WebScanController:
                 }
 
             run_id = self._data["run_id"]
-            self._begin_decision_locked()
+            self._begin_decision_locked(run_id)
         self._launch(self._run_decisions, run_id, "web-decision-retry")
         return self.status()
 
@@ -428,6 +517,7 @@ class WebScanController:
 
     def _run_scan(self, run_id):
         logger.info("WEB SCAN | Stage 1 scanner entered | run_id=%s", run_id)
+        start_decision = False
         try:
             scanner = self._scanner_factory()
             summary = scanner.run(
@@ -511,19 +601,35 @@ class WebScanController:
                     self._persist_locked()
                     return
 
-                self._data["operation_status"] = (
-                    "COMPLETED"
-                    if scan_status == "COMPLETED"
-                    else "SCAN_PARTIAL"
-                )
-                self._data["errors"]["decision"] = None
+                if scan_status == "PARTIAL" and not decision_eligible:
+                    self._data["operation_status"] = "SCAN_PARTIAL"
+                    self._data["errors"]["scan"] = (
+                        eligibility_error or self._data["errors"]["scan"]
+                    )
+                    self._data["message"] = (
+                        eligibility_error
+                        or "DecisionRunner was not started because the "
+                        "partial scan was not eligible."
+                    )
+                    self._data["completed_at"] = self._now()
+                    self._persist_locked()
+                    return
+
+                self._begin_decision_locked(run_id)
                 self._data["message"] = (
-                    "Initial Scan finished. Run DecisionRunner to process "
-                    "current persisted Watchlist and swing-plan candidates."
+                    "Initial Scan finished. DecisionRunner started "
+                    "automatically for the persisted candidates."
                 )
-                self._data["completed_at"] = self._now()
                 self._persist_locked()
-                return
+                start_decision = True
+
+            if start_decision:
+                self._launch(
+                    self._run_decisions,
+                    run_id,
+                    "web-automatic-decision",
+                )
+            return
 
         except Exception as exc:
             logger.exception("WEB SCAN | Stage 1 failed | run_id=%s", run_id)
@@ -712,9 +818,13 @@ class WebScanController:
 
             runner = self._decision_runner_factory()
             try:
-                plan_ids = self._candidate_plan_ids(
-                    runner.select_candidate_plan_ids()
-                )
+                with self._lock:
+                    persisted_plan_ids = self._data.get(
+                        "qualified_plan_ids"
+                    )
+                if persisted_plan_ids is None:
+                    persisted_plan_ids = runner.select_candidate_plan_ids()
+                plan_ids = self._candidate_plan_ids(persisted_plan_ids)
             except Exception:
                 close = getattr(runner, "close", None)
                 if callable(close):
@@ -812,7 +922,7 @@ class WebScanController:
 
     def status(self):
         with self._lock:
-            return deepcopy(self._data)
+            return self._status_locked()
 
 
 scan_controller = WebScanController()

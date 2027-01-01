@@ -3,6 +3,7 @@ import logging
 import math
 from datetime import datetime
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import config.trading_config as trading_config
 
@@ -156,7 +157,9 @@ class EntryExecutor:
             # Persist the original simulated fill for safe recovery.
             "paper_fill_qty": qty,
             "paper_fill_price": paper_fill_price,
-            "paper_fill_at": datetime.now().astimezone().isoformat(),
+            "paper_fill_at": datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).isoformat(),
         }
 
         try:

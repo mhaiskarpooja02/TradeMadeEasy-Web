@@ -10,6 +10,7 @@ class WorkflowRunRepository:
     """Persist operator initiated workflow state in the existing algo DB."""
 
     TABLE = "tradefriend_workflow_runs"
+    DAILY_SCAN_TABLE = "tradefriend_initial_scan_days"
 
     def __init__(self, db_path=ALGO_DB):
         self.db_path = str(db_path)
@@ -31,6 +32,15 @@ class WorkflowRunRepository:
                         started_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL,
                         payload_json TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {self.DAILY_SCAN_TABLE} (
+                        trading_date TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL UNIQUE,
+                        claimed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                     )
                     """
                 )
@@ -82,6 +92,32 @@ class WorkflowRunRepository:
             ).fetchone()
 
         return json.loads(row["payload_json"]) if row else None
+
+    def claim_scan_day(self, trading_date, run_id):
+        with closing(self._connect()) as connection:
+            with connection:
+                cursor = connection.execute(
+                    f"""
+                    INSERT OR IGNORE INTO {self.DAILY_SCAN_TABLE} (
+                        trading_date, run_id
+                    ) VALUES (?, ?)
+                    """,
+                    (trading_date, run_id),
+                )
+                return cursor.rowcount == 1
+
+    def has_scan_for_trading_date(self, trading_date):
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                f"""
+                SELECT 1
+                FROM {self.DAILY_SCAN_TABLE}
+                WHERE trading_date = ?
+                LIMIT 1
+                """,
+                (trading_date,),
+            ).fetchone()
+        return row is not None
 
     def close(self):
         # Connections are scoped to individual repository operations.

@@ -8,9 +8,13 @@ logger = get_logger(__name__)
 
 class SymbolResolver:
 
-    def __init__(self, stock_repo=None):
-        self.stock_repo = stock_repo or StockRepository()
-        self._owns_repository = stock_repo is None
+    def __init__(self, stock_repo=None, read_only=False):
+        if stock_repo is None:
+            self.stock_repo = StockRepository(read_only=read_only)
+            self._owns_repository = True
+        else:
+            self.stock_repo = stock_repo
+            self._owns_repository = False
 
     def resolve(self, symbol):
         if not symbol:
